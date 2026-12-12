@@ -2444,7 +2444,9 @@ class MovieDiscoveryHandlerTests(unittest.TestCase):
         self.assertEqual(cache["prev_top10_kp_ids"], [c["kp_id"] for c in previous["cards"][:10]])
         self.assertFalse(bot._movie_discovery_cache_has_gating_degradation(cache))
         self.assertIn("rutracker_paused=True", "\n".join(logs.output))
-        self.assertIn("direct_errors=1 jackett_ok=1 jackett_reports=1", "\n".join(logs.output))
+        rt.search.assert_not_called()
+        self.assertIn("direct_errors=0 jackett_ok=1 jackett_reports=1", "\n".join(logs.output))
+        self.assertIn("jackett_served=1 direct_calls=0 direct_paused=0", "\n".join(logs.output))
 
     def test_new_drops_unusable_cards_before_taking_ten(self):
         cache = self._churn_cache()
@@ -3366,7 +3368,11 @@ class MovieDiscoveryCoverageTests(unittest.TestCase):
             payloads.append(MagicMock(text=json.dumps({"Results": rows, "Indexers": statuses})))
         client._session.get.side_effect = payloads + [payloads[0]]
         client.get_indexers = MagicMock(return_value=[{"id": k} for k in names + ["eztv", "yts"]])
-        cache, report = self._run(client, {}, [q for q, _, _ in specs], enabled)
+        direct = self._direct()
+        cache, report = self._run(client, {}, [q for q, _, _ in specs], enabled, direct=direct)
+        direct.search.assert_not_called()
+        self.assertEqual(report["counts"]["rutracker_raw"], 0)
+        self.assertEqual(report["counts"]["rutracker_via_jackett"], 4)
         self.assertEqual(client._session.get.call_count, 4)
         self.assertEqual(old_count, 178)
         self.assertEqual(report["counts"]["jackett_raw"], 722)
@@ -3391,10 +3397,154 @@ class MovieDiscoveryCoverageTests(unittest.TestCase):
         self.assertEqual(stats["kinozal"]["limited"], 6)
         self.assertEqual(stats["kinozal"]["received"], 206)
 
-    def _run(self, client, previous, queries, enabled, unready=()):
+    @staticmethod
+    def _jackett(*responses, ids=("rutracker", "kinozal")):
+        client = MagicMock()
+        client.get_indexers.return_value = [{"id": name} for name in ids]
+        client.search_with_statuses.side_effect = responses
+        return client
+
+    @staticmethod
+    def _direct():
+        direct = MagicMock(cooldown_active=False)
+        direct.search.return_value = [
+            SimpleNamespace(title="Fresh Film 2026 1080p", size="20 GB", topic_id="123"),
+        ]
+        return direct
+
+    def test_jackett_ok_empty_and_real_rows_skip_direct_even_if_another_indexer_failed(self):
+        queries = ["2026 2160p", "2026 1080p", "2025 2160p", "2025 1080p"]
+        ok = JackettIndexerStatus("RuTracker", "RT", 2, 0, "")
+        bad_kz = JackettIndexerStatus("kinozal", "KZ", 1, 0, "offline")
+        partial = JackettIndexerStatus("rutracker", "RT", 1, 2, "partial")
+        row = SimpleNamespace(title="Filtered out", tracker=" RuTracker ", size="1 KB")
+        client = self._jackett(([], [ok, bad_kz]), ([row], []), ([], [partial]), ([], [ok]))
+        direct = self._direct()
+        cache, report = self._run(client, {}, queries, {"rutracker"}, direct=direct)
+        direct.search.assert_not_called()
+        self.assertEqual(report["counts"]["rutracker_via_jackett"], 4)
+        self.assertEqual(report["counts"]["rutracker_direct_calls"], 0)
+        self.assertNotIn("rutracker:error", report["decision_counts"])
+        self.assertEqual(report["failed_by_query"], {queries[0]: ["kinozal"]})
+        self.assertFalse(bot._movie_discovery_cache_has_gating_degradation(cache))
+
+    def test_failed_rt_uses_direct_only_for_that_query_and_recovers_automatically(self):
+        queries = ["2026 2160p", "2026 1080p"]
+        ok = JackettIndexerStatus("rutracker", "RT", 2, 0, "")
+        failed = JackettIndexerStatus("rutracker", "RT", 1, 0, "offline")
+        client = self._jackett(([], [ok]), ([], [failed]), ([], [ok]), ([], [ok]))
+        direct = self._direct()
+        cache, report = self._run(client, {}, queries, {"rutracker"}, direct=direct)
+        direct.search.assert_called_once_with(queries[1], torrent_age_days=bot.MOVIE_DISCOVERY_RUTRACKER_TM)
+        self.assertEqual(cache["last_failed_indexer_ids"], ["rutracker"])
+        self.assertEqual(cache["last_failed_specs"], [])
+        self.assertEqual(report["failed_by_query"], {queries[1]: ["rutracker"]})
+        self.assertEqual(report["tracker_stats"]["@direct"]["accepted"], 1)
+        self.assertEqual(len(bot._movie_rating_releases(cache["all_releases"], {"rutracker"})), 1)
+        self.assertEqual(bot._movie_rating_releases(cache["all_releases"], {"kinozal"}), [])
+        clean, report = self._run(client, cache, queries, {"rutracker"}, direct=direct)
+        self.assertEqual(direct.search.call_count, 1)
+        self.assertFalse(bot._movie_discovery_cache_has_gating_degradation(clean))
+        self.assertEqual(clean["all_releases"], [])
+        self.assertEqual(report["failed_by_query"], {})
+
+    def test_missing_rt_report_or_unknown_without_rows_falls_back(self):
+        for statuses in ([], [JackettIndexerStatus("rutracker", "RT", 0, 0, "")]):
+            with self.subTest(statuses=statuses):
+                direct = self._direct()
+                kz = SimpleNamespace(title="Other Film 2026 1080p", tracker="kinozal", size="18 GB")
+                client = self._jackett(([kz], statuses))
+                cache, report = self._run(client, {}, ["2026 1080p"], {"rutracker", "kinozal"}, direct=direct)
+                direct.search.assert_called_once()
+                self.assertEqual(report["failed_by_query"], {"2026 1080p": ["rutracker"]})
+                self.assertEqual({r["source"] for r in cache["all_releases"]}, {"jackett", "rutracker"})
+
+    def test_direct_403_pauses_remaining_queries_without_repeated_errors(self):
+        queries = ["2026 2160p", "2026 1080p", "2025 2160p", "2025 1080p"]
+        failed = JackettIndexerStatus("rutracker", "RT", 1, 0, "offline")
+        client = self._jackett(*[([], [failed]) for _ in queries])
+        direct = self._direct()
+
+        def blocked(*args, **kwargs):
+            direct.cooldown_active = True
+            raise bot.RutrackerError("HTTP 403")
+
+        direct.search.side_effect = blocked
+        previous = {"cards": [{"kp_id": i} for i in range(1, 11)]}
+        cache, report = self._run(client, previous, queries, {"rutracker"}, direct=direct)
+        direct.search.assert_called_once()
+        self.assertEqual(report["counts"]["rutracker_direct_calls"], 1)
+        self.assertEqual(report["counts"]["rutracker_direct_paused"], 3)
+        self.assertEqual(report["decision_counts"]["rutracker:error"], 1)
+        self.assertEqual(report["tracker_stats"]["@direct"]["failures"], 1)
+        self.assertEqual(report["failed_by_query"], {q: ["@direct", "rutracker"] for q in queries})
+        self.assertTrue(report["degraded_cache_rejected"])
+        self.assertEqual(cache["cards"], previous["cards"])
+
+    def test_jackett_offline_still_uses_direct_and_preserves_retry(self):
+        direct = self._direct()
+        client = self._jackett(bot.JackettError("offline"))
+        cache, report = self._run(client, {}, ["2026 1080p"], {"rutracker"}, direct=direct)
+        direct.search.assert_called_once()
+        self.assertEqual(cache["last_failed_specs"], [[2026, "1080p"]])
+        self.assertEqual(report["failed_by_query"], {"2026 1080p": ["*"]})
+        self.assertEqual(report["counts"]["rutracker_raw"], 1)
+
+    def test_standalone_direct_works_without_jackett_or_rt_indexer(self):
+        for client in (None, self._jackett(([], []), ids=("kinozal",))):
+            direct = self._direct()
+            cache, report = self._run(client, {}, ["2026 1080p"], {"kinozal"}, direct=direct)
+            direct.search.assert_called_once()
+            self.assertEqual(report["failed_by_query"], {})
+            self.assertEqual(report["tracker_stats"]["@direct"]["movies"], 1)
+            self.assertEqual(len(bot._movie_rating_releases(cache["all_releases"], {"kinozal"})), 1)
+
+    def test_direct_only_pause_keeps_failure_signal_without_search(self):
+        direct = self._direct()
+        direct.cooldown_active = True
+        cache, report = self._run(None, {}, ["2026 1080p"], set(), direct=direct)
+        direct.search.assert_not_called()
+        self.assertEqual(report["failed_by_query"], {"2026 1080p": ["@direct"]})
+        self.assertEqual(cache["last_failed_specs"], [[2026, "1080p"]])
+        self.assertNotIn("rutracker:error", report["decision_counts"])
+
+    def test_disabled_rt_failure_does_not_add_direct_or_block_notifications(self):
+        failed = JackettIndexerStatus("rutracker", "RT", 1, 0, "offline")
+        direct = self._direct()
+        cache, report = self._run(self._jackett(([], [failed])), {}, ["2026 1080p"], {"kinozal"}, direct=direct)
+        direct.search.assert_not_called()
+        self.assertEqual(cache["last_failed_indexer_ids_disabled"], ["rutracker"])
+        self.assertFalse(bot._movie_discovery_cache_has_gating_degradation(cache))
+
+    def test_fresh_fallback_supersedes_cached_jackett_copy_but_keeps_other_topics(self):
+        query = "2026 1080p"
+        rows = [SimpleNamespace(title=f"Film {n} {query}", size="20 GB", tracker="rutracker",
+                                topic_url=f"https://rutracker.org/forum/viewtopic.php?t={n}") for n in (123, 456)]
+        ok = JackettIndexerStatus("rutracker", "RT", 2, 2, "")
+        failed = JackettIndexerStatus("rutracker", "RT", 1, 0, "offline")
+        client = self._jackett((rows, [ok]), ([], [failed]))
+        direct = self._direct()
+        prev, _ = self._run(client, {}, [query], {"rutracker"}, direct=direct)
+        cache, report = self._run(client, prev, [query], {"rutracker"}, direct=direct)
+        self.assertEqual(report["tracker_stats"]["rutracker"]["restored"], 1)
+        self.assertEqual(len(cache["all_releases"]), 2)
+        self.assertEqual({r["title"] for r in cache["all_releases"]}, {"Fresh Film 2026 1080p", "Film 456 2026 1080p"})
+
+    def test_overlapping_queries_prefer_fresh_jackett_topic_to_fallback(self):
+        row = SimpleNamespace(title="Film 2026 1080p", size="20 GB", tracker="rutracker",
+                              topic_url="https://rutracker.org/forum/viewtopic.php?t=123")
+        ok = JackettIndexerStatus("rutracker", "RT", 2, 1, "")
+        failed = JackettIndexerStatus("rutracker", "RT", 1, 0, "offline")
+        client = self._jackett(([], [failed]), ([row], [ok]))
+        cache, report = self._run(client, {}, ["2026 2160p", "2026 1080p"], {"rutracker"}, direct=self._direct())
+        self.assertEqual([r["source"] for r in cache["all_releases"]], ["jackett"])
+        self.assertEqual(report["tracker_stats"]["@direct"]["after_dedup"], 0)
+
+    def _run(self, client, previous, queries, enabled, unready=(), *, direct=None):
         with (
             patch.object(bot, "jackett_client", client),
-            patch.object(bot, "rutracker_client", None),
+            patch.object(bot, "rutracker_client", direct),
+            patch.object(bot, "JACKETT_INDEXERS", "all"),
             patch.object(bot, "kinopoisk_client", None),
             patch.object(bot, "GPT_ENABLED", False),
             patch.object(bot, "MOVIE_DISCOVERY_JACKETT_REQUIRE_DATE", False),

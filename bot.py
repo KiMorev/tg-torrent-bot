@@ -2044,10 +2044,10 @@ def _format_admin_movie_discovery_details() -> str:
     )
     qualities = ", ".join(_movie_parse_qualities(MOVIE_DISCOVERY_QUALITIES))
     sources = []
-    if rutracker_client is not None:
-        sources.append("Rutracker")
     if jackett_client is not None:
         sources.append("Jackett")
+    if rutracker_client is not None:
+        sources.append("RuTracker напрямую (резерв)" if jackett_client is not None else "RuTracker напрямую")
     source_text = ", ".join(sources) if sources else "нет источников"
 
     lines = [
@@ -2055,7 +2055,7 @@ def _format_admin_movie_discovery_details() -> str:
         "",
         f"• Источники: {source_text}",
         f"• Общие фильтры: {qualities} · КП от {MOVIE_DISCOVERY_MIN_KP_RATING:g}",
-        f"• Rutracker: {_movie_rutracker_tm_label(MOVIE_DISCOVERY_RUTRACKER_TM)}",
+        f"• RuTracker напрямую: {_movie_rutracker_tm_label(MOVIE_DISCOVERY_RUTRACKER_TM)}",
         f"• Jackett: {'только с датой' if MOVIE_DISCOVERY_JACKETT_REQUIRE_DATE else 'без строгой даты'} · "
         f"до {MOVIE_DISCOVERY_JACKETT_MAX_AGE_DAYS} дн.",
         f"• Автообновление: раз в {MOVIE_DISCOVERY_INTERVAL_HOURS} ч",
@@ -3378,8 +3378,13 @@ def _movie_tracker_id(release: dict) -> str:
 
 def _movie_release_identity(release: dict) -> tuple:
     # A newer copy of the same topic supersedes a changed title, size or seed count.
+    tracker = _movie_tracker_id(release)
+    if tracker in {"rutracker", "@direct"}:
+        topic_id = release.get("topic_id") or _extract_rutracker_topic_id(str(release.get("topic_url") or ""))
+        if topic_id:
+            return ("rutracker", str(topic_id))
     topic = release.get("topic_id") or release.get("topic_url")
-    return (_movie_tracker_id(release), str(topic) if topic else _movie_fingerprint(release))
+    return (tracker, str(topic) if topic else _movie_fingerprint(release))
 
 
 def _movie_valid_origins(release: dict, now: datetime) -> dict[str, str]:
@@ -3434,6 +3439,13 @@ def _supplement_releases_for_failed_queries(
     return supplemented
 
 
+def _movie_in_rating(release: dict, enabled: set[str] | None) -> bool:
+    # A fallback for a Jackett indexer follows its toggle even on a cache-only rebuild.
+    # A standalone direct client has no corresponding toggle.
+    tracker = release.get("fallback_for") or _movie_tracker_id(release)
+    return enabled is None or tracker == "@direct" or tracker in enabled
+
+
 def _movie_tracker_stats(
     counts: dict[str, Counter], releases: list[dict], enabled: set[str] | None,
 ) -> dict[str, dict]:
@@ -3449,7 +3461,7 @@ def _movie_tracker_stats(
         row["after_dedup"] = row.get("after_dedup", 0) + 1
         if release.get("restored"):
             row["restored"] = row.get("restored", 0) + 1
-        if enabled is not None and key != "@direct" and key not in enabled:
+        if not _movie_in_rating(release, enabled):
             row["excluded"] = row.get("excluded", 0) + 1
         elif release.get("movie_title") and release.get("year"):
             movies.setdefault(key, set()).add(_movie_card_key(release["movie_title"], release["year"]))
@@ -3461,10 +3473,7 @@ def _movie_tracker_stats(
 
 
 def _movie_rating_releases(releases: list[dict], enabled: set[str] | None) -> list[dict]:
-    return [
-        r for r in releases
-        if enabled is None or r.get("source") != "jackett" or _movie_tracker_id(r) in enabled
-    ]
+    return [r for r in releases if _movie_in_rating(r, enabled)]
 
 
 def _movie_limited_jackett_results(results: list, counts: dict[str, Counter]):
@@ -3721,13 +3730,16 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
     releases = []
     audit_rows = []
     reason_counts = Counter()
-    source_counts = Counter()
+    source_counts = Counter(rutracker_raw=0)
 
     failed_query_specs: list[tuple[int | None, str]] = []
     failed_indexer_ids: set[str] = set()
     failed_by_query: dict[str, set[str]] = {}
     tracker_counts: dict[str, Counter] = {}
     jackett_rt_statuses: list[bool] = []
+    rt_expected = "rutracker" in (guard_pool_ids if guard_pool_ids is not None else known_tracker_ids)
+    rt_selected = enabled_ids is None or "rutracker" in enabled_ids
+    direct_calls = direct_paused = jackett_rt_served = 0
 
     for search_query in queries:
         # Parse year and quality from query string «YYYY <quality>».
@@ -3739,6 +3751,7 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
         query_quality = parts[1].lower() if len(parts) > 1 else ""
 
         failed = failed_by_query.setdefault(search_query, set())
+        rt_served = False
 
         if jackett_client is not None:
             try:
@@ -3746,12 +3759,21 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
                 source_counts["jackett_raw"] += len(results)
                 received_at = datetime.now(DISPLAY_TIMEZONE).isoformat()
                 _record_jackett_guard_statuses(statuses, source="movie_discovery", query=search_query)
+                # Check raw rows before any date, quality or rating filters. Some
+                # Jackett responses omit the Indexers report but still contain RT.
+                rt_reports = [
+                    st.is_ok for st in statuses
+                    if _jackett_guard.normalize_indexer_id(st.indexer_id) == "rutracker"
+                ]
+                jackett_rt_statuses.extend(rt_reports)
+                rt_served = any(rt_reports) or any(
+                    _jackett_guard.normalize_indexer_id(getattr(row, "tracker", "")) == "rutracker"
+                    for row in results
+                )
                 for st in statuses:
                     tracker = _jackett_guard.normalize_indexer_id(st.indexer_id)
                     stats = tracker_counts.setdefault(tracker, Counter())
-                    if tracker == "rutracker":
-                        jackett_rt_statuses.append(st.is_ok)
-                    if st.is_ok:
+                    if st.is_ok or (tracker == "rutracker" and rt_served):
                         # Successful search (including zero matches), or
                         # usable results despite the reported status.
                         continue
@@ -3763,6 +3785,12 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
                         "(status=%d results=%d error=%r) — will supplement from prev",
                         st.indexer_id, search_query, st.status, st.results, st.error[:120],
                     )
+                if rt_expected and not rt_served and "rutracker" not in failed:
+                    # A missing report without rows is not a confirmed empty search.
+                    failed_indexer_ids.add("rutracker")
+                    failed.add("rutracker")
+                    tracker_counts.setdefault("rutracker", Counter())["failures"] += 1
+                    logger.warning("movie_discovery: Jackett missing RuTracker report for %r", search_query)
                 for result in _movie_limited_jackett_results(results, tracker_counts):
                     release, reason = _movie_evaluate_result(
                         result,
@@ -3788,18 +3816,33 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
                 for tracker in current_tracker_ids:
                     tracker_counts.setdefault(tracker, Counter())["failures"] += 1
 
-        if rutracker_client is not None:
+        rt_fallback = jackett_client is not None and (rt_expected or "rutracker" in failed)
+        if rt_served:
+            jackett_rt_served += 1
+        elif rutracker_client is not None and (not rt_fallback or rt_selected):
             direct_stats = tracker_counts.setdefault("@direct", Counter())
-            try:
-                results = await asyncio.to_thread(
-                    rutracker_client.search,
-                    search_query,
-                    torrent_age_days=MOVIE_DISCOVERY_RUTRACKER_TM,
-                )
-                source_counts["rutracker_raw"] += len(results)
-                direct_stats["received"] += len(results)
+            # The first failed login may have started a pause within this refresh.
+            if getattr(rutracker_client, "cooldown_active", False):
+                direct_paused += 1
+                failed.add("@direct")
+            else:
+                direct_calls += 1
+                try:
+                    direct_results = await asyncio.to_thread(
+                        rutracker_client.search,
+                        search_query,
+                        torrent_age_days=MOVIE_DISCOVERY_RUTRACKER_TM,
+                    )
+                except RutrackerError:
+                    logger.warning("Movie discovery Rutracker search failed: %s", search_query, exc_info=True)
+                    reason_counts["rutracker:error"] += 1
+                    direct_stats["failures"] += 1
+                    failed.add("@direct")
+                    direct_results = []
+                source_counts["rutracker_raw"] += len(direct_results)
+                direct_stats["received"] += len(direct_results)
                 received_at = datetime.now(DISPLAY_TIMEZONE).isoformat()
-                for result in results:
+                for result in direct_results:
                     release, reason = _movie_evaluate_result(
                         result,
                         source="rutracker",
@@ -3809,18 +3852,13 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
                     reason_counts[f"rutracker:{reason}"] += 1
                     audit_rows.append(_movie_discovery_audit_row(search_query, "rutracker", result, release, reason))
                     if release:
+                        if rt_fallback:
+                            release["fallback_for"] = "rutracker"
                         release["discovery_queries"] = {search_query: received_at}
                         direct_stats["accepted"] += 1
                         releases.append(release)
-            except RutrackerError:
-                logger.warning("Movie discovery Rutracker search failed: %s", search_query, exc_info=True)
-                reason_counts["rutracker:error"] += 1
-                direct_stats["failures"] += 1
-                # A healthy Jackett response (even zero hits) is authoritative.
-                if jackett_client is None or "*" in failed:
-                    failed.add("@direct")
 
-        if "*" in failed or "@direct" in failed:
+        if "*" in failed or (jackett_client is None and "@direct" in failed):
             failed_query_specs.append((query_year, query_quality))
             logger.warning("movie_discovery: query %r unavailable sources=%s", search_query, sorted(failed))
 
@@ -3849,9 +3887,10 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
         )
 
     logger.info(
-        "movie_discovery: rutracker direct_enabled=%s direct_errors=%d jackett_ok=%d jackett_reports=%d",
+        "movie_discovery: rutracker direct_enabled=%s direct_errors=%d jackett_ok=%d jackett_reports=%d "
+        "jackett_served=%d direct_calls=%d direct_paused=%d",
         rutracker_client is not None, reason_counts.get("rutracker:error", 0),
-        sum(jackett_rt_statuses), len(jackett_rt_statuses),
+        sum(jackett_rt_statuses), len(jackett_rt_statuses), jackett_rt_served, direct_calls, direct_paused,
     )
     logger.info(
         "movie_discovery: sources fetched jackett_raw=%d rutracker_raw=%d accepted=%d errors=jackett:%d,rutracker:%d",
@@ -3862,8 +3901,16 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
         reason_counts.get("rutracker:error", 0),
     )
 
+    # One topic can match more than one year/quality pair. Prefer a fresh
+    # Jackett copy if a different query also returned it through the fallback.
+    jackett_topics = {
+        _movie_release_identity(r) for r in releases
+        if not r.get("restored") and _movie_tracker_id(r) == "rutracker"
+    }
     by_fingerprint = {}
     for release in releases:
+        if release.get("fallback_for") == "rutracker" and _movie_release_identity(release) in jackett_topics:
+            continue
         key = _movie_fingerprint(release)
         if key in by_fingerprint:
             release["discovery_queries"] = {
@@ -4036,6 +4083,9 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
         "queries": queries,
         "counts": {
             **dict(source_counts),
+            "rutracker_via_jackett": jackett_rt_served,
+            "rutracker_direct_calls": direct_calls,
+            "rutracker_direct_paused": direct_paused,
             "jackett_limited": sum(row["limited"] for row in tracker_stats.values()),
             "accepted_before_dedup": len(releases),
             "accepted_after_dedup": len(by_fingerprint),
