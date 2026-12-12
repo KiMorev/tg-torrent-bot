@@ -101,7 +101,7 @@
 | `config.py` | `.env` -> `AppSettings`, дефолты, feature flags, таймауты Jackett, пути к state-файлам. |
 | `app_context.py` | Общий runtime context и клиенты внешних сервисов. |
 | `download_station.py` | Synology Download Station API, ошибки, lock вокруг HTTP-сессии. |
-| `rutracker.py` | Прямой клиент RuTracker. `_post_login` собирает HTTP-статус, тип страницы, признаки проверки и число переходов. `diagnose` во время паузы возвращает последний результат без запроса. Для Jackett в `_jackett_warmup_status_snapshot` отдельно читаются состояние и время проверки индексера из Guardian. |
+| `rutracker.py` | Прямой клиент RuTracker. `_authenticate` получает форму и выполняет вход в одной сессии. `_auth_info` и `_check_auth_response` различают этап, HTTP-статус, проверку браузера и капчу. `diagnose` использует подтверждённую сессию, во время паузы возвращает последний результат без запроса. Состояние индексера через Jackett отдельно читает `_jackett_warmup_status_snapshot` из Guardian. |
 | `jackett.py` | Jackett API: search, indexers, warmup probe, download proxy, magnet redirect; статусы JSON-поиска `2=OK` (включая 0 раздач), `1=Error`, `0=Unknown` разделяют пустую выдачу и сбой для поиска, `/new` и Guardian. |
 | `jackett_guard.py` | Чистая state-machine готовности Jackett-индексеров: `ok`/`warming`/`degraded`/`quarantined`/`manual_required`, backoff, due retry и unready summary для `/new`. |
 | `jackett_subscriptions.py` | Якорь подписки и выбор новой серии/раздачи из Jackett results. |

@@ -68,6 +68,34 @@ class FakeTrackerService:
 
 
 class DiagnosticsTests(unittest.TestCase):
+    def test_direct_login_stage_and_failure_are_visible_during_pause(self):
+        examples = (
+            ("form", 403, "blocked", "header", "HTTP 403", "Получение формы входа", "cf-mitigated"),
+            ("submit", 403, "blocked", "none", "HTTP 403", "Отправка формы входа", "доступ ограничен"),
+            ("submit", 200, "captcha", "none", "капча", "Отправка формы входа", "требуется капча"),
+            ("submit", 200, "login", "none", "неверные данные входа", "Отправка формы входа", "проверьте настройки"),
+            ("verify", 200, "login", "none", "сессия не подтверждена", "Проверка после входа", "не подтверждена"),
+        )
+        for stage, status, page, source, reason, label, message in examples:
+            with self.subTest(stage=stage, reason=reason):
+                report = run_diagnostics(
+                    rutracker_client=FakeRutracker({
+                        "login_ok": False, "error": f"На паузе ({reason})",
+                        "login_info": {
+                            "stage": stage, "status": status, "page": page, "redirects": 0,
+                            "challenge": source != "none", "challenge_source": source, "captcha": page == "captcha",
+                        },
+                        "cooldown_seconds": 55, "cooldown_reason": reason,
+                    }),
+                    jackett_client=FakeJackett(), ds_client=FakeDownloadStation(),
+                    tracker_service=FakeTrackerService(), display_timezone=timezone.utc,
+                )
+                direct = format_diagnostics_section(report, "downloads")
+                self.assertIn(f"{label}: HTTP {status}", direct)
+                self.assertIn(message, direct)
+                if reason != "неверные данные входа":
+                    self.assertNotIn("проверьте настройки", direct)
+
     def test_direct_login_block_is_distinct_from_last_jackett_check(self):
         report = run_diagnostics(
             rutracker_client=FakeRutracker({

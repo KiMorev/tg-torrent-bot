@@ -1,8 +1,10 @@
 import logging
+import re
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Literal
+from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
@@ -81,19 +83,14 @@ class RutrackerClient:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _has_captcha(html: str) -> bool:
-        """Return True when the page requires solving a CAPTCHA."""
-        markers = ("cap_code", "cap_sid", "captcha", "recaptcha")
-        low = html.lower()
-        return any(m in low for m in markers)
-
-    @staticmethod
-    def _page_type(html: str, http_status: int = 200) -> PageType:
+    def _page_type(html: str, http_status: int = 200, *, captcha: bool | None = None) -> PageType:
         """Classify a Rutracker response page."""
         if http_status in (403, 503):
             return "blocked"
         low = html.lower()
-        if any(m in low for m in ("cap_code", "cap_sid", "captcha", "recaptcha")):
+        if captcha is None:
+            captcha = any(m in low for m in ("cap_code", "cap_sid", "captcha", "recaptcha"))
+        if captcha:
             return "captcha"
         if "login_username" in low:
             return "login"
@@ -105,64 +102,140 @@ class RutrackerClient:
     # Auth
     # ------------------------------------------------------------------
 
-    def _post_login(self) -> requests.Response:
-        self._last_login_info = {}
-        resp = self._session.post(
-            _LOGIN_URL,
-            data={
-                "login_username": self._username,
-                "login_password": self._password,
-                "login": "Вход",
-            },
-            timeout=15,
-            allow_redirects=True,
-        )
-        # Only bounded classifications and counts may leave the client.
+    def _auth_info(self, resp: requests.Response, stage: str, redirects: int = 0) -> dict:
+        """Only report classifications. URLs, form fields and cookies stay private."""
         body = resp.text.lower()
-        info = {
-            "status": resp.status_code,
-            "page": self._page_type(body, resp.status_code),
-            "challenge": any(marker in body for marker in ("just a moment", "cf-chl-", "/challenge-platform/")),
-            "captcha": self._has_captcha(body),
-            "redirects": len(getattr(resp, "history", ()) or ()),
+        headers = requests.structures.CaseInsensitiveDict(resp.headers)
+        signal = ""
+        if headers.get("cf-mitigated", "").strip().lower() == "challenge":
+            signal = "header"
+        elif any(marker in body for marker in (
+            "<title>just a moment", "cf-chl-", "cf_chl_opt", "/challenge-platform/h/g/orchestrate/",
+        )):
+            signal = "html"
+        # A link to help about CAPTCHA or an unused script isn't a CAPTCHA prompt.
+        captcha = any(marker in body for marker in (
+            "cap_code", "cap_sid", "g-recaptcha", "h-captcha", "введите код с картинки",
+        )) or bool(re.search(r'<(?:input|img)\b[^>]*(?:name|id|src)=["\'][^"\']*captcha', body))
+        page = self._page_type(body, resp.status_code, captcha=captcha)
+        if signal or resp.status_code in (403, 429, 503):
+            page = "blocked"
+        return {
+            "stage": stage, "status": resp.status_code, "page": page,
+            "challenge": bool(signal), "challenge_source": signal or "none", "captcha": captcha,
+            "redirects": redirects + len(getattr(resp, "history", ()) or ()),
         }
+
+    def _check_auth_response(self, info: dict) -> None:
         self._last_login_info = info
         logger.info(
             "Rutracker direct login: status=%(status)d page=%(page)s challenge=%(challenge)s "
-            "captcha=%(captcha)s redirects=%(redirects)d", info,
+            "captcha=%(captcha)s redirects=%(redirects)d stage=%(stage)s evidence=%(challenge_source)s", info,
         )
-        return resp
-
-    @_synchronized
-    def login(self) -> None:
-        self._check_cooldown()
-        try:
-            resp = self._post_login()
-            resp.raise_for_status()
-        except requests.RequestException as e:
-            status_code = self._http_status_from_exception(e)
-            if status_code in (403, 503):
-                self._raise_with_backoff(
-                    f"Rutracker вернул HTTP {status_code} при авторизации.",
-                    f"HTTP {status_code}",
-                )
-            self._raise_with_backoff(f"Не удалось подключиться к rutracker: {type(e).__name__}", "сетевая ошибка")
-
-        if "bb_session" not in self._session.cookies:
-            if self._has_captcha(resp.text):
-                self._raise_with_backoff(
-                    "Rutracker требует решения капчи.\n"
-                    "Войдите на rutracker.org в браузере с этого IP, "
-                    "решите капчу вручную, затем попробуйте снова.",
-                    "капча",
-                )
-            raise RutrackerError(
-                "Авторизация не удалась. Проверьте логин/пароль в настройках бота."
+        status = info["status"]
+        if info["page"] == "blocked" or status >= 400:
+            reason = f"HTTP {status}"
+            detail = " Требуется проверка браузера." if info["challenge"] else ""
+            self._raise_with_backoff(
+                f"Rutracker вернул {reason} при авторизации.{detail}",
+                "проверка браузера" if info["challenge"] and status == 200 else reason,
             )
+        if info["captcha"]:
+            self._raise_with_backoff("Rutracker требует решения капчи на сайте.", "капча")
+        if status != 200 and not (info["stage"] == "submit" and status in (301, 302, 303)):
+            self._raise_with_backoff("Неожиданный ответ при входе на Rutracker.", f"HTTP {status}")
+
+    def _login_fields(self, resp: requests.Response) -> dict:
+        soup = BeautifulSoup(resp.text, "html.parser")
+        for form in soup.find_all("form"):
+            if str(form.get("method", "")).lower() != "post":
+                continue
+            if not (form.select_one('input[name="login_username"]') and
+                    form.select_one('input[name="login_password"][type="password" i]')):
+                continue
+            try:
+                action = urljoin(_LOGIN_URL, str(form.get("action", "")).strip())
+            except ValueError:
+                continue
+            if action.split("?", 1)[0].split("#", 1)[0] != _LOGIN_URL:
+                continue
+            fields = {
+                node["name"]: node.get("value", "")
+                for node in form.select('input[type="hidden" i][name]:not([disabled])')
+                if node["name"] not in ("login_username", "login_password", "login")
+            }
+            submit = form.select_one('input[type="submit" i][name="login"], button[name="login"]')
+            fields.update(
+                login_username=self._username, login_password=self._password,
+                login=submit.get("value", "Вход") if submit else "Вход",
+            )
+            charset = form.get("accept-charset") or resp.encoding or ""
+            if isinstance(charset, list):
+                charset = charset[0] if charset else ""
+            if charset.lower() in ("windows-1251", "cp1251"):
+                try:
+                    return {name: value.encode("cp1251") for name, value in fields.items()}
+                except UnicodeEncodeError:
+                    self._raise_with_backoff("Символы не поддерживаются формой Rutracker.", "кодировка формы")
+            return fields
+        self._raise_with_backoff("Не найдена стандартная форма входа Rutracker.", "форма входа не найдена")
+
+    def _has_active_session(self, resp: requests.Response) -> bool:
+        return (
+            "bb_session" in self._session.cookies
+            and not self._is_login_page(resp.text)
+            and bool(re.search(r"""<(?:a|button)\b[^>]*(?:href|id)\s*=\s*["'][^"']*logout""", resp.text, re.I))
+        )
+
+    def _authenticate(self) -> None:
+        self._logged_in = False
+        # A previous bb_session can outlive the server-side session.
+        if "bb_session" in self._session.cookies:
+            del self._session.cookies["bb_session"]
+        form = self._session.get(_LOGIN_URL, timeout=15, allow_redirects=False)
+        self._check_auth_response(self._auth_info(form, "form"))
+        resp = self._session.post(
+            _LOGIN_URL, data=self._login_fields(form), headers={"Referer": _LOGIN_URL},
+            timeout=15, allow_redirects=False,
+        )
+        self._check_auth_response(self._auth_info(resp, "submit"))
+        body = resp.text.lower()
+        if resp.status_code == 200 and any(marker in body for marker in (
+            "неверный пароль", "неверное имя пользователя", "неверный логин",
+            "неправильный пароль", "вы ввели неверное имя", "invalid username or password",
+        )):
+            self._raise_with_backoff(
+                "Авторизация не удалась. Проверьте логин и пароль Rutracker.", "неверные данные входа",
+            )
+
+        # Never replay a credential POST on a redirect. Verify on a fixed, trusted URL.
+        redirected = resp.status_code in (301, 302, 303)
+        needs_verification = (
+            "bb_session" in self._session.cookies
+            and not self._is_login_page(resp.text)
+            and not self._has_active_session(resp)
+        )
+        if redirected or needs_verification:
+            resp = self._session.get(_INDEX_URL, timeout=10, allow_redirects=False)
+            self._check_auth_response(self._auth_info(resp, "verify", redirects=int(redirected)))
+        if not self._has_active_session(resp):
+            self._raise_with_backoff("Rutracker не подтвердил вход в аккаунт.", "сессия не подтверждена")
 
         self._logged_in = True
         self._clear_backoff()
         logger.info("Rutracker login successful")
+
+    @_synchronized
+    def login(self) -> None:
+        self._check_cooldown()
+        self._last_login_info = {}
+        try:
+            self._authenticate()
+        except requests.RequestException as exc:
+            self._last_login_info = {}
+            self._raise_with_backoff(
+                f"Не удалось подключиться к Rutracker: {type(exc).__name__}", "сетевая ошибка",
+            )
 
     def _ensure_logged_in(self) -> None:
         if not self._logged_in:
@@ -249,7 +322,7 @@ class RutrackerClient:
         - reachable (bool)       — server responded (even with 4xx/5xx)
         - http_status (int|None) — HTTP status of the index page
         - page_type (str)        — classification of the index page
-        - login_ok (bool)        — True if bb_session cookie was set
+        - login_ok (bool)        — True if the authenticated page and cookie agree
         - captcha (bool)         — captcha detected on login response
         - error (str)            — human-readable error description (empty if OK)
         """
@@ -273,10 +346,9 @@ class RutrackerClient:
         self._last_login_info = {}
         # Step 1 — can we reach the server at all?
         try:
-            idx = self._session.get(_INDEX_URL, timeout=10, allow_redirects=True)
+            idx = self._session.get(_INDEX_URL, timeout=10, allow_redirects=False)
             result["reachable"] = True
             result["http_status"] = idx.status_code
-            result["page_type"] = self._page_type(idx.text, idx.status_code)
         except requests.ConnectionError as e:
             self._set_backoff("нет соединения")
             result["error"] = f"Нет соединения с rutracker.org: {type(e).__name__}"
@@ -290,49 +362,19 @@ class RutrackerClient:
             result["error"] = f"Сетевая ошибка: {type(e).__name__}"
             return result
 
-        if result["http_status"] in (403, 503):
-            self._set_backoff(f"HTTP {result['http_status']}")
-            result["error"] = (
-                f"Rutracker вернул HTTP {result['http_status']} — "
-                "возможно, IP сервера заблокирован или сработала защита Cloudflare."
-            )
-            return result
-
-        # Step 2 — try to log in (always fresh attempt)
-        self._logged_in = False
         try:
-            login_resp = self._post_login()
-            login_resp.raise_for_status()
-        except requests.RequestException as e:
-            code = self._http_status_from_exception(e)
-            reason = f"HTTP {code}" if code else "ошибка авторизации"
-            self._set_backoff(reason)
-            result["error"] = f"Ошибка запроса авторизации: {reason}"
-            return result
-
-        login_html = login_resp.text
-
-        if "bb_session" in self._session.cookies:
+            info = self._auth_info(idx, "index")
+            result["page_type"] = info["page"]
+            self._check_auth_response(info)
+            if self._has_active_session(idx):
+                self._logged_in = True
+                self._clear_backoff()
+            else:
+                self.login()
             result["login_ok"] = True
-            self._logged_in = True
-            self._clear_backoff()
-            return result
-
-        # Login failed — figure out why
-        if self._has_captcha(login_html):
-            self._set_backoff("капча")
-            result["captcha"] = True
-            result["error"] = (
-                "Rutracker требует решения капчи. "
-                "Войдите на rutracker.org вручную с этого IP, "
-                "решите капчу в браузере, затем попробуйте снова."
-            )
-        else:
-            result["error"] = (
-                "Авторизация не удалась. "
-                "Проверьте RUTRACKER_USERNAME и RUTRACKER_PASSWORD в настройках бота."
-            )
-
+        except RutrackerError as exc:
+            result["error"] = str(exc)
+            result["captcha"] = self._last_login_info.get("page") == "captcha"
         return result
 
     @_synchronized
@@ -378,6 +420,10 @@ class RutrackerClient:
             if page_type in ("captcha", "blocked"):
                 reason = "капча" if page_type == "captcha" else f"HTTP {resp.status_code}"
                 self._raise_with_backoff("Rutracker временно не готов выполнять поиск.", reason)
+
+            if self._is_login_page(html):
+                self._logged_in = False
+                self._raise_with_backoff("Rutracker снова запросил вход.", "сессия истекла")
 
         results = self._parse_search_results(html)
         self._clear_backoff()

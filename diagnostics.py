@@ -135,7 +135,7 @@ def _rutracker_error(raw: str) -> ServiceDiagnostic:
         return ServiceDiagnostic("Rutracker", "warn", _summary("warn", "🔎", "Rutracker", "ещё запускается"))
     if "captcha" in rl or "капч" in rl:
         return ServiceDiagnostic("Rutracker", "warn", _summary("warn", "🔎", "Rutracker", "требуется капча"))
-    if "авторизация не удалась" in rl or "username" in rl or "password" in rl:
+    if "авторизация не удалась" in rl or "неверные данные входа" in rl or "username" in rl or "password" in rl:
         return ServiceDiagnostic(
             "Rutracker",
             "error",
@@ -211,23 +211,38 @@ def _rutracker_diagnostic(rutracker_client) -> ServiceDiagnostic:
     except Exception as exc:
         return _rutracker_error(type(exc).__name__)
 
+    info = status.get("login_info") or {}
     if status.get("login_ok"):
         service = ServiceDiagnostic("Rutracker", "ok", _summary("ok", "🔎", "Rutracker", "подключен"))
+    elif info.get("challenge"):
+        service = ServiceDiagnostic(
+            "Rutracker", "warn", _summary("warn", "🔎", "Rutracker", "требуется проверка браузера"),
+        )
+    elif info.get("page") == "blocked":
+        service = ServiceDiagnostic(
+            "Rutracker", "error", _summary("error", "🔎", "Rutracker", "доступ ограничен"),
+        )
     else:
         service = _rutracker_error(str(status.get("error", "Неизвестная ошибка")))
     details = ["   Прямое подключение без Jackett"]
     if status.get("http_status"):
         details.append(f"   Главная страница: HTTP {status['http_status']}")
-    info = status.get("login_info")
     if info:
         page = {
             "normal": "обычная страница", "login": "форма входа",
             "captcha": "капча", "blocked": "доступ ограничен",
         }.get(info["page"], "тип страницы не определён")
-        details.append(f"   Последний вход: HTTP {info['status']} · {page} · переходов: {info['redirects']}")
+        stage = {
+            "index": "Проверка сессии", "form": "Получение формы входа",
+            "submit": "Отправка формы входа", "verify": "Проверка после входа",
+        }.get(info.get("stage"), "Последний вход")
+        details.append(f"   {stage}: HTTP {info['status']} · {page} · переходов: {info['redirects']}")
         if info["challenge"]:
-            details.append("   Обнаружены признаки страницы проверки браузера")
-        if info["captcha"] and info["page"] != "captcha":
+            if info.get("challenge_source") == "header":
+                details.append("   Cloudflare запросил проверку браузера (cf-mitigated)")
+            else:
+                details.append("   Обнаружены признаки страницы проверки браузера")
+        elif info["captcha"] and info["page"] != "captcha":
             details.append("   Обнаружены признаки капчи")
     if status.get("cooldown_seconds"):
         details.append(
