@@ -68,6 +68,30 @@ class FakeTrackerService:
 
 
 class DiagnosticsTests(unittest.TestCase):
+    def test_direct_login_block_is_distinct_from_last_jackett_check(self):
+        report = run_diagnostics(
+            rutracker_client=FakeRutracker({
+                "login_ok": False, "error": "HTTP 403", "http_status": 200,
+                "login_info": {"status": 403, "page": "blocked", "challenge": True,
+                               "captcha": False, "redirects": 2},
+                "cooldown_seconds": 899, "cooldown_reason": "HTTP 403",
+            }),
+            jackett_client=FakeJackett(),
+            jackett_warmup_status={"enabled": False, "rutracker_state": "ok",
+                                   "rutracker_checked_at": "2026-12-12T11:26:00+00:00"},
+            ds_client=FakeDownloadStation(), tracker_service=FakeTrackerService(), display_timezone=timezone.utc,
+        )
+        direct = format_diagnostics_section(report, "downloads")
+        self.assertIn("Главная страница: HTTP 200", direct)
+        self.assertIn("Последний вход: HTTP 403", direct)
+        self.assertIn("переходов: 2", direct)
+        self.assertIn("проверки браузера", direct)
+        self.assertIn("Пауза: 899 с", direct)
+        jackett = format_diagnostics_section(report, "jackett")
+        self.assertIn("RuTracker через Jackett (последняя проверка): работал", jackett)
+        self.assertIn("12.12 11:26 UTC", jackett)
+        self.assertNotIn("HTTP 403", jackett)
+
     def test_run_diagnostics_collects_core_statuses(self) -> None:
         report = run_diagnostics(
             rutracker_client=FakeRutracker(),

@@ -11,10 +11,11 @@ import shutil
 import time
 import uuid
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
+from functools import partial
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -517,10 +518,26 @@ _jackett_warmup_cursor: int = 0
 _JACKETT_WARMUP_STATUS: dict[str, object] = {}
 
 
-logging.basicConfig(
-    level=settings.log_level,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
+class _SafeLogFormatter(logging.Formatter):
+    """Redact the final line, including URL arguments and exception tracebacks."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = super().format(record)
+        for secret in (BOT_TOKEN, RUTRACKER_PASSWORD, DS_PASSWORD, JACKETT_API_KEY,
+                       PLEX_TOKEN, PLEX_WEBHOOK_TOKEN, OPENAI_API_KEY, KINOPOISK_API_KEY):
+            if secret:
+                text = text.replace(secret, "[redacted]")
+        text = re.sub(r"(?i)(/bot)\d+(?::|%3a)[\w-]+", r"\1[redacted]", text)
+        return re.sub(
+            r"(?im)(\b(?:set-cookie|cookie|authorization|login_password|password|bb_session)\b['\"]?\s*[:=])[^\r\n]*",
+            r"\1 [redacted]", text,
+        )
+
+
+_log_handler = logging.StreamHandler()
+_log_handler.setFormatter(_SafeLogFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+logging.basicConfig(level=settings.log_level, handlers=[_log_handler])
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("tg_torrent_drop")
 
 
@@ -905,6 +922,9 @@ def _jackett_warmup_status_snapshot() -> dict:
     status["query"] = JACKETT_WARMUP_QUERY
     status["batch_size"] = JACKETT_WARMUP_BATCH_SIZE
     status["next_check"] = _format_warmup_dt(_next_jackett_warmup_at)
+    entry = _load_jackett_guard_state()["indexers"].get("rutracker", {})
+    status["rutracker_state"] = entry.get("state")
+    status["rutracker_checked_at"] = entry.get("last_checked_at")
     return status
 
 
@@ -3026,7 +3046,7 @@ def _movie_discovery_card_token(card: dict) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
-def _find_movie_discovery_card(cards: list[dict], index: int, token: str = "") -> dict | None:
+def _find_movie_discovery_card(cards: list[dict], index: int, token: str) -> dict | None:
     if token:
         if 0 <= index < len(cards) and _movie_discovery_card_token(cards[index]) == token:
             return cards[index]
@@ -3034,8 +3054,7 @@ def _find_movie_discovery_card(cards: list[dict], index: int, token: str = "") -
             if _movie_discovery_card_token(card) == token:
                 return card
         return None
-    if 0 <= index < len(cards):
-        return cards[index]
+    # Old index-only buttons cannot identify the original film after a refresh.
     return None
 
 
@@ -3057,6 +3076,12 @@ def _movie_discovery_audit_row(search_query: str, source: str, result, release: 
     }
 
 
+def _movie_subscription_button(subscribed: bool) -> InlineKeyboardButton:
+    if subscribed:
+        return InlineKeyboardButton("🔕 Отписаться от /new", callback_data="new:unsubscribe")
+    return InlineKeyboardButton("🔔 Подписаться на /new", callback_data="new:subscribe")
+
+
 def _movie_discovery_keyboard(cards: list[dict], chat_id: int | None = None) -> InlineKeyboardMarkup:
     rows = []
     for index, card in enumerate(cards[:10], 1):
@@ -3069,9 +3094,7 @@ def _movie_discovery_keyboard(cards: list[dict], chat_id: int | None = None) -> 
             callback_data=f"new:show:{index - 1}:{_movie_discovery_card_token(card)}",
         )])
     is_subscribed = chat_id is not None and _is_movie_subscribed(chat_id)
-    sub_label = "🔕 Отписаться от /new" if is_subscribed else "🔔 Подписаться на /new"
-    sub_cb = "new:unsubscribe" if is_subscribed else "new:subscribe"
-    rows.append([InlineKeyboardButton(sub_label, callback_data=sub_cb)])
+    rows.append([_movie_subscription_button(is_subscribed)])
     rows.append([
         InlineKeyboardButton(BUTTON_REFRESH, callback_data="new:refresh", style="primary"),
         InlineKeyboardButton(BUTTON_CLOSE, callback_data="new:close"),
@@ -3079,23 +3102,19 @@ def _movie_discovery_keyboard(cards: list[dict], chat_id: int | None = None) -> 
     return InlineKeyboardMarkup(rows)
 
 
-def _movie_discovery_confirmed_cards(cache: dict, limit: int = 10) -> list[dict]:
-    """Return cards stable enough to show in /new and notify about.
-
-    When previous top-10 data exists, a card must survive one refresh cycle
-    before it becomes visible. Without previous data (fresh install / migration)
-    keep the historical behavior.
-    """
+def _movie_discovery_available_cards(cache: dict) -> list[dict]:
+    """Prepare a fresh ranked view. Remove unusable releases before taking ten."""
     cards = [
-        prepared for card in (cache.get("cards") or [])
-        if isinstance(card, dict)
-        and (prepared := _movie_prepare_card_releases(card)) is not None
+        card for card in (cache.get("cards") or [])
+        if isinstance(card, dict) and isinstance(card.get("releases"), list) and card["releases"]
     ]
-    prev_top10_set = {kp for kp in (cache.get("prev_top10_kp_ids") or []) if kp}
-    if not prev_top10_set:
-        return cards[:limit]
-    confirmed = [card for card in cards if card.get("kp_id") in prev_top10_set]
-    return confirmed[:limit]
+    _recompute_and_resort_cards(cards)
+    return cards
+
+
+def _confirmed_from_top10(top_cards: list[dict], cache: dict) -> list[dict]:
+    previous = set(cache.get("prev_top10_kp_ids") or [])
+    return [card for card in top_cards[:10] if card.get("kp_id") and card["kp_id"] in previous]
 
 
 def _movie_card_tracker_labels(card: dict) -> str:
@@ -3133,7 +3152,9 @@ def _movie_countries_text(card: dict) -> str:
     return ", ".join(cleaned[:2])
 
 
-def _format_movie_discovery_cache(cache: dict, chat_id: int | None = None) -> str:
+def _format_movie_discovery_cache(
+    cache: dict, chat_id: int | None = None, *, cards: list[dict] | None = None,
+) -> str:
     """Render the /new top-10 list.
 
     When ``chat_id`` is supplied, the «🆕» badge appears only on films that this
@@ -3143,7 +3164,8 @@ def _format_movie_discovery_cache(cache: dict, chat_id: int | None = None) -> st
     ``chat_id`` is None (legacy or system callers without a user context) the
     badge is omitted.
     """
-    cards = _movie_discovery_confirmed_cards(cache)
+    if cards is None:
+        cards = _movie_discovery_available_cards(cache)[:10]
     updated_at = _format_saved_datetime_html(
         cache.get("updated_at"),
         date_time_format="r",
@@ -3166,6 +3188,7 @@ def _format_movie_discovery_cache(cache: dict, chat_id: int | None = None) -> st
         )
         return "\n".join(lines)
 
+    compact = lines.copy()
     for index, card in enumerate(cards[:10], 1):
         main_title = html_module.escape(str(card.get("title") or "Без названия"))
         alt_title = html_module.escape(str(card.get("alt_title") or ""))
@@ -3198,6 +3221,10 @@ def _format_movie_discovery_cache(cache: dict, chat_id: int | None = None) -> st
             plex_mark = f" ✅ {html_module.escape(plex_res)}" if plex_res else " ✅"
         else:
             plex_mark = ""
+        compact.append(
+            f"\n{index}. <b>{html_module.escape(_short_title(card, limit=90))}</b>{plex_mark}{new_mark}"
+            f"\n   {year} · {html_module.escape(str(card.get('best_quality') or '?'))}{kp_text}"
+        )
         tracker_labels = _movie_card_tracker_labels(card)
         tracker_text = f" · {html_module.escape(tracker_labels)}" if tracker_labels else ""
         # PR2: GPT-generated 1-line «why this film» explanation, shown only
@@ -3216,7 +3243,12 @@ def _format_movie_discovery_cache(cache: dict, chat_id: int | None = None) -> st
             f"   Раздач: {html_module.escape(str(card.get('release_count') or len(card.get('releases') or [])))}{tracker_text}"
             f"{explanation_text}{genres_text}{kp_text}"
         )
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    # Telegram counts displayed text, not the markup around it.
+    plain_text = html_module.unescape(re.sub(r"<[^>]*>", "", text))
+    if len(plain_text.encode("utf-16-le")) // 2 > 4096:
+        return "\n".join(compact)
+    return text
 
 
 def _restore_first_seen_from_previous(
@@ -3502,13 +3534,7 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
     _prev_top10_kp_ids = [
         c.get("kp_id") for c in _prev_cards_for_log[:10] if c.get("kp_id")
     ]
-    _rutracker_paused = False
-    try:
-        if rutracker_client is not None and hasattr(rutracker_client, "_cooldown_until"):
-            cd = getattr(rutracker_client, "_cooldown_until", None)
-            _rutracker_paused = bool(cd and cd > now.timestamp())
-    except Exception:
-        pass
+    _rutracker_paused = bool(getattr(rutracker_client, "cooldown_active", False))
     logger.info(
         "movie_discovery: refresh started prev_cards=%d rutracker_paused=%s jackett=%s",
         len(_prev_cards_for_log),
@@ -3576,6 +3602,7 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
     # broken or returned a degraded snapshot — exactly the «cards=23,
     # added=12, removed=19» churn observed in production.
     failed_indexer_ids: set[str] = set()
+    jackett_rt_statuses: list[bool] = []
 
     for search_query in queries:
         # Parse year and quality from query string «YYYY <quality>».
@@ -3600,6 +3627,8 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
                 # just the missing trackers from prev cache.
                 _record_jackett_guard_statuses(statuses, source="movie_discovery", query=search_query)
                 for st in statuses:
+                    if _jackett_guard.normalize_indexer_id(st.indexer_id) == "rutracker":
+                        jackett_rt_statuses.append(st.is_ok)
                     if st.is_ok:
                         # Successful search (including zero matches), or
                         # usable results despite the reported status.
@@ -3718,6 +3747,11 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
             failed_query_specs or "none",
         )
 
+    logger.info(
+        "movie_discovery: rutracker direct_enabled=%s direct_errors=%d jackett_ok=%d jackett_reports=%d",
+        rutracker_client is not None, reason_counts.get("rutracker:error", 0),
+        sum(jackett_rt_statuses), len(jackett_rt_statuses),
+    )
     logger.info(
         "movie_discovery: sources fetched jackett_raw=%d rutracker_raw=%d accepted=%d errors=jackett:%d,rutracker:%d",
         source_counts.get("jackett_raw", 0),
@@ -3967,6 +4001,11 @@ async def _recompute_movie_discovery_from_cache() -> None:
     _enrich_cards_with_plex(new_cache.get("cards") or [])
     new_cache["all_releases"] = all_releases
     new_cache["kp_api_stats"] = cache.get("kp_api_stats")
+    # Local tracker preferences do not constitute a new network refresh.
+    for key in ("prev_top10_kp_ids", "last_failed_specs", "last_failed_indexer_ids",
+                "last_failed_indexer_ids_disabled", "last_degraded_refresh"):
+        if key in cache:
+            new_cache[key] = cache[key]
     _save_movie_discovery_cache(new_cache)
     logger.info("Movie discovery recomputed from cache: cards=%d", len(new_cache.get("cards", [])))
 
@@ -4351,14 +4390,11 @@ def _movie_notification_snapshot_changed(cards: list[dict]) -> bool:
     cache_cards = cache.get("cards") if isinstance(cache.get("cards"), list) else []
     if not cache_cards:
         return False
-    _recompute_and_resort_cards(cache_cards)
     current_ids = [
         str(card.get("kp_id"))
-        for card in _movie_discovery_confirmed_cards(cache, limit=len(snapshot_ids))
+        for card in _movie_discovery_available_cards(cache)[:len(snapshot_ids)]
         if card.get("kp_id")
     ]
-    if not current_ids:
-        return False
     return current_ids != snapshot_ids
 
 
@@ -4700,9 +4736,8 @@ async def _run_movie_discovery_notifications(
          ``cache.prev_top10_kp_ids``). A genuinely-new film waits one cycle for
          confirmation; a transient dies before reaching the user.
     """
-    raw_cards = cache.get("cards") if isinstance(cache.get("cards"), list) else []
-    raw_top_cards = raw_cards[:10]
-    top_cards = _movie_discovery_confirmed_cards(cache)
+    raw_top_cards = _movie_discovery_available_cards(cache)[:10]
+    top_cards = _confirmed_from_top10(raw_top_cards, cache)
     settings = _load_movie_discovery_settings()
     subs = settings.get("movie_subscriptions") or {}
     if not isinstance(subs, dict):
@@ -4713,6 +4748,9 @@ async def _run_movie_discovery_notifications(
     out_of_window = not _is_in_notification_window()
 
     if not top_cards:
+        if skip_push and not cache.get("prev_top10_kp_ids"):
+            logger.info("movie_discovery: notify skipped — first refresh after startup")
+            return
         if raw_top_cards:
             logger.info(
                 "movie_discovery: notify skipped — no confirmed cards "
@@ -4729,12 +4767,6 @@ async def _run_movie_discovery_notifications(
         logger.info("movie_discovery: notify skipped — degraded refresh")
         return
 
-    if top_cards and skip_push and not (cache.get("prev_top10_kp_ids") or []):
-        # Layer B: first refresh after startup without previous top-10 data.
-        # The cache is available via /new, but no push is sent until another
-        # refresh confirms the first snapshot.
-        logger.info("movie_discovery: notify skipped — first refresh after startup")
-        return
     if top_cards and skip_push:
         logger.info("movie_discovery: first refresh after startup — notifying confirmed cards only")
 
@@ -5060,10 +5092,7 @@ async def _movie_discovery_loop(app: "Application") -> None:
         if is_first:
             logger.info("movie_discovery: first refresh after startup BEGIN")
         cache = await _refresh_movie_discovery_cache()
-        # Layer B of false-push protection: the very first refresh after
-        # startup runs against a cold Jackett (its indexer cache hasn't
-        # warmed up yet), so the resulting top-10 may contain transients.
-        # We update the cache so /new works, but suppress the push.
+        # After startup, only a previous saved top ten can confirm incoming cards.
         await _run_movie_discovery_notifications(cache, app, skip_push=is_first)
         if is_first:
             logger.info("movie_discovery: first refresh after startup DONE")
@@ -26641,6 +26670,32 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def _show_movie_discovery_list(
+    cache: dict, chat_id: int | None, path: str, send: Callable[..., Awaitable[object]],
+) -> None:
+    """Use one selection for message, buttons and per-user history."""
+    available = _movie_discovery_available_cards(cache)
+    visible = available[:10]
+    _enrich_cards_with_plex(visible)
+    result = await send(
+        text=_format_movie_discovery_cache(cache, chat_id=chat_id, cards=visible),
+        reply_markup=_movie_discovery_keyboard(visible, chat_id=chat_id),
+        parse_mode="HTML",
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+    # send_message/reply_text return a Message; retry helpers return False on failure.
+    delivered = bool(result)
+    logger.info(
+        "movie_discovery: /new render path=%s chat=%s cache_cards=%d available=%d shown=%d "
+        "confirmed=%d delivered=%s top10_kp=[%s]",
+        path, chat_id, len(cache.get("cards") or []), len(available), len(visible) if delivered else 0,
+        len(_confirmed_from_top10(visible, cache)), delivered,
+        ",".join(str(c.get("kp_id") or "-") for c in visible),
+    )
+    if delivered and chat_id:
+        _mark_user_shown_in_new(chat_id, visible)
+
+
 async def movie_new_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_allowed(update):
         logger.warning("Rejected /new from chat_id=%s", _chat_id(update))
@@ -26654,12 +26709,6 @@ async def movie_new_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     chat_id = update.effective_chat.id if update.effective_chat else None
     cache = _load_movie_discovery_cache()
-    logger.info(
-        "movie_discovery: /new render path=command chat=%s cache_cards=%d top10_kp=[%s]",
-        chat_id,
-        len(cache.get("cards") or []),
-        ",".join(str(c.get("kp_id") or "-") for c in (cache.get("cards") or [])[:10]),
-    )
     if not cache.get("cards"):
         busy_mode = _movie_discovery_refresh_busy_mode()
         progress_text = (
@@ -26674,37 +26723,9 @@ async def movie_new_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             ]]),
         )
         cache = await _refresh_movie_discovery_cache()
-        visible_cards = _movie_discovery_confirmed_cards(cache)
-        await _safe_edit_message(
-            progress,
-            _format_movie_discovery_cache(cache, chat_id=chat_id),
-            reply_markup=_movie_discovery_keyboard(visible_cards, chat_id=chat_id),
-            parse_mode="HTML",
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
-        )
-        _mark_user_shown_in_new(chat_id, visible_cards)
-        await _delete_command_message_safely(update, context, "new command")
-        return
-
-    # Re-apply Plex badges from current in-memory library (cheap, no network).
-    # Needed after restart: JSON cache may have stale in_plex values.
-    _enrich_cards_with_plex(cache.get("cards") or [])
-
-    # Recompute scores under current formula/year and resort. Cache stores
-    # `score` snapshotted at last refresh — formula or year boundary changes
-    # leave the order stale until the next refresh. Pure CPU, no network.
-    _recompute_and_resort_cards(cache.get("cards") or [])
-    visible_cards = _movie_discovery_confirmed_cards(cache)
-
-    await update.message.reply_text(
-        _format_movie_discovery_cache(cache, chat_id=chat_id),
-        reply_markup=_movie_discovery_keyboard(visible_cards, chat_id=chat_id),
-        parse_mode="HTML",
-        link_preview_options=LinkPreviewOptions(is_disabled=True),
-    )
-    # Mark the displayed top-10 as 'seen' for this user — the «🆕» badge will
-    # disappear next time they open /new (until a new film appears).
-    _mark_user_shown_in_new(chat_id, visible_cards)
+        await _show_movie_discovery_list(cache, chat_id, "command", partial(_safe_edit_message, progress))
+    else:
+        await _show_movie_discovery_list(cache, chat_id, "command", update.message.reply_text)
     await _delete_command_message_safely(update, context, "new command")
 
 
@@ -26731,21 +26752,7 @@ async def movie_new_refresh_callback(update: Update, context: ContextTypes.DEFAU
     )
     logger.info("movie_discovery: /new render path=refresh_callback chat=%s — refreshing now", chat_id)
     cache = await _refresh_movie_discovery_cache()
-    logger.info(
-        "movie_discovery: /new render path=refresh_callback chat=%s post_refresh cache_cards=%d top10_kp=[%s]",
-        chat_id,
-        len(cache.get("cards") or []),
-        ",".join(str(c.get("kp_id") or "-") for c in (cache.get("cards") or [])[:10]),
-    )
-    visible_cards = _movie_discovery_confirmed_cards(cache)
-    await _safe_edit_callback(
-        query,
-        _format_movie_discovery_cache(cache, chat_id=chat_id),
-        reply_markup=_movie_discovery_keyboard(visible_cards, chat_id=chat_id),
-        parse_mode="HTML",
-        link_preview_options=LinkPreviewOptions(is_disabled=True),
-    )
-    _mark_user_shown_in_new(chat_id, visible_cards)
+    await _show_movie_discovery_list(cache, chat_id, "refresh_callback", partial(_safe_edit_callback, query))
 
 
 async def movie_new_close_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -26767,47 +26774,37 @@ async def movie_new_close_callback(update: Update, context: ContextTypes.DEFAULT
         asyncio.create_task(_send_auto_delete(context.bot, chat_id, "Закрыто"))
 
 
-async def movie_new_subscribe_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def _toggle_movie_subscription(update: Update, subscribed: bool) -> None:
     query = update.callback_query
     if not query:
         return
     if not _is_allowed(update):
         await query.answer("Недоступно", show_alert=True)
         return
-    chat_id = query.message.chat.id if query.message else None
-    if chat_id:
-        _set_movie_subscription(chat_id, True)
-    await query.answer("Подписан на обновления 🔔")
-    # Redraw keyboard so the button reflects the new state
-    cache = _load_movie_discovery_cache()
-    visible_cards = _movie_discovery_confirmed_cards(cache)
+    if query.message:
+        _set_movie_subscription(query.message.chat.id, subscribed)
+    await query.answer("Подписан на обновления 🔔" if subscribed else "Отписан от обновлений")
+    # Keep the original movie tokens even if the cache has changed.
+    markup = _current_callback_reply_markup(query)
+    if not markup:
+        return
+    rows = [
+        [_movie_subscription_button(subscribed) if button.callback_data in ("new:subscribe", "new:unsubscribe")
+         else button for button in row]
+        for row in markup.inline_keyboard
+    ]
     try:
-        await query.edit_message_reply_markup(
-            reply_markup=_movie_discovery_keyboard(visible_cards, chat_id=chat_id),
-        )
-    except Exception:
-        pass
+        await query.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup(rows))
+    except (BadRequest, NetworkError):
+        logger.debug("Could not update /new subscription button", exc_info=True)
+
+
+async def movie_new_subscribe_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _toggle_movie_subscription(update, True)
 
 
 async def movie_new_unsubscribe_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    if not query:
-        return
-    if not _is_allowed(update):
-        await query.answer("Недоступно", show_alert=True)
-        return
-    chat_id = query.message.chat.id if query.message else None
-    if chat_id:
-        _set_movie_subscription(chat_id, False)
-    await query.answer("Отписан от обновлений")
-    cache = _load_movie_discovery_cache()
-    visible_cards = _movie_discovery_confirmed_cards(cache)
-    try:
-        await query.edit_message_reply_markup(
-            reply_markup=_movie_discovery_keyboard(visible_cards, chat_id=chat_id),
-        )
-    except Exception:
-        pass
+    await _toggle_movie_subscription(update, False)
 
 
 async def movie_new_open_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -26867,25 +26864,11 @@ async def movie_new_open_callback(update: Update, context: ContextTypes.DEFAULT_
             push_id,
         )
     cache = _load_movie_discovery_cache()
-    logger.info(
-        "movie_discovery: /new render path=open_callback chat=%s cache_cards=%d top10_kp=[%s]",
-        chat_id,
-        len(cache.get("cards") or []),
-        ",".join(str(c.get("kp_id") or "-") for c in (cache.get("cards") or [])[:10]),
-    )
-    _enrich_cards_with_plex(cache.get("cards") or [])
-    _recompute_and_resort_cards(cache.get("cards") or [])
-    visible_cards = _movie_discovery_confirmed_cards(cache)
     if not chat_id:
         return
-    await context.bot.send_message(
-        chat_id=chat_id,
-        text=_format_movie_discovery_cache(cache, chat_id=chat_id),
-        reply_markup=_movie_discovery_keyboard(visible_cards, chat_id=chat_id),
-        parse_mode="HTML",
-        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    await _show_movie_discovery_list(
+        cache, chat_id, "open_callback", partial(context.bot.send_message, chat_id=chat_id),
     )
-    _mark_user_shown_in_new(chat_id, visible_cards)
     try:
         if query.message:
             await query.message.delete()
@@ -27302,7 +27285,8 @@ async def movie_new_show_releases(update: Update, context: ContextTypes.DEFAULT_
     await query.answer()
     chat_id = query.message.chat.id if query.message else None
     cache = _load_movie_discovery_cache()
-    cards = _movie_discovery_confirmed_cards(cache)
+    available = _movie_discovery_available_cards(cache)
+    cards = available[:10]
     try:
         parts = (query.data or "").split(":")
         index = int(parts[2])
@@ -27314,10 +27298,12 @@ async def movie_new_show_releases(update: Update, context: ContextTypes.DEFAULT_
         )
         return ConversationHandler.END
 
-    card = _find_movie_discovery_card(cards, index, token)
+    # Match the original film by token even when it dropped below the top ten.
+    card = _find_movie_discovery_card(available, index, token)
     if card is None:
         await query.edit_message_text(
-            "Новинка изменилась после обновления кэша. Обновите список и выберите фильм ещё раз.",
+            "Новинка изменилась после обновления кэша. Обновите список и выберите фильм ещё раз."
+            if cards else "По этой новинке пока нет подходящих раздач. Обновите список.",
             reply_markup=_movie_discovery_keyboard(cards, chat_id=chat_id),
         )
         return ConversationHandler.END
@@ -27366,17 +27352,7 @@ async def movie_new_back(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     chat_id = query.message.chat.id if query.message else None
     await query.answer()
     cache = _load_movie_discovery_cache()
-    cards = _movie_discovery_confirmed_cards(cache)
-    try:
-        await query.edit_message_text(
-            _format_movie_discovery_cache(cache),
-            reply_markup=_movie_discovery_keyboard(cards, chat_id=chat_id),
-            parse_mode="HTML",
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
-        )
-    except BadRequest as e:
-        if not _is_message_not_modified(e):
-            raise
+    await _show_movie_discovery_list(cache, chat_id, "back", partial(_safe_edit_callback, query))
     return ConversationHandler.END
 
 

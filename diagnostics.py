@@ -209,12 +209,44 @@ def _rutracker_diagnostic(rutracker_client) -> ServiceDiagnostic:
     try:
         status = rutracker_client.diagnose()
     except Exception as exc:
-        return _rutracker_error(str(exc))
+        return _rutracker_error(type(exc).__name__)
 
     if status.get("login_ok"):
-        return ServiceDiagnostic("Rutracker", "ok", _summary("ok", "🔎", "Rutracker", "подключен"))
+        service = ServiceDiagnostic("Rutracker", "ok", _summary("ok", "🔎", "Rutracker", "подключен"))
+    else:
+        service = _rutracker_error(str(status.get("error", "Неизвестная ошибка")))
+    details = ["   Прямое подключение без Jackett"]
+    if status.get("http_status"):
+        details.append(f"   Главная страница: HTTP {status['http_status']}")
+    info = status.get("login_info")
+    if info:
+        page = {
+            "normal": "обычная страница", "login": "форма входа",
+            "captcha": "капча", "blocked": "доступ ограничен",
+        }.get(info["page"], "тип страницы не определён")
+        details.append(f"   Последний вход: HTTP {info['status']} · {page} · переходов: {info['redirects']}")
+        if info["challenge"]:
+            details.append("   Обнаружены признаки страницы проверки браузера")
+        if info["captcha"] and info["page"] != "captcha":
+            details.append("   Обнаружены признаки капчи")
+    if status.get("cooldown_seconds"):
+        details.append(
+            f"   Пауза: {status['cooldown_seconds']} с · {html.escape(status['cooldown_reason'])}"
+        )
+    else:
+        details.extend(service.details)
+    return ServiceDiagnostic(service.name, service.status, service.summary, details)
 
-    return _rutracker_error(str(status.get("error", "Неизвестная ошибка")))
+
+def _jackett_rutracker_detail(warmup_status: dict | None) -> str:
+    status = warmup_status or {}
+    label = {
+        "ok": "работал", "warming": "прогрев", "degraded": "ошибка",
+        "quarantined": "на паузе", "manual_required": "нужна проверка",
+    }.get(status.get("rutracker_state"), "нет данных")
+    checked = _short_datetime(status.get("rutracker_checked_at"))
+    suffix = f" · {checked} UTC" if checked else ""
+    return f"   RuTracker через Jackett (последняя проверка): {label}{suffix}"
 
 
 def _jackett_diagnostic(jackett_client, warmup_status: dict | None = None) -> ServiceDiagnostic:
@@ -239,7 +271,8 @@ def _jackett_diagnostic(jackett_client, warmup_status: dict | None = None) -> Se
         "Jackett",
         "ok",
         _summary("ok", "🌐", "Jackett", f"подключен · {len(indexer_names)} {_plural_ru(len(indexer_names), 'индексер', 'индексера', 'индексеров')}"),
-        [f"   Индексеры: {html.escape(indexer_list)}", *_jackett_warmup_details(warmup_status)],
+        [f"   Индексеры: {html.escape(indexer_list)}", _jackett_rutracker_detail(warmup_status),
+         *_jackett_warmup_details(warmup_status)],
     )
 
 

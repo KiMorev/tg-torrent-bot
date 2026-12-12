@@ -74,6 +74,7 @@ class RutrackerClient:
         self._backoff_current_seconds = 0.0
         self._cooldown_until = 0.0
         self._cooldown_reason = ""
+        self._last_login_info: dict = {}
 
     # ------------------------------------------------------------------
     # Page classification helpers
@@ -104,20 +105,39 @@ class RutrackerClient:
     # Auth
     # ------------------------------------------------------------------
 
+    def _post_login(self) -> requests.Response:
+        self._last_login_info = {}
+        resp = self._session.post(
+            _LOGIN_URL,
+            data={
+                "login_username": self._username,
+                "login_password": self._password,
+                "login": "Вход",
+            },
+            timeout=15,
+            allow_redirects=True,
+        )
+        # Only bounded classifications and counts may leave the client.
+        body = resp.text.lower()
+        info = {
+            "status": resp.status_code,
+            "page": self._page_type(body, resp.status_code),
+            "challenge": any(marker in body for marker in ("just a moment", "cf-chl-", "/challenge-platform/")),
+            "captcha": self._has_captcha(body),
+            "redirects": len(getattr(resp, "history", ()) or ()),
+        }
+        self._last_login_info = info
+        logger.info(
+            "Rutracker direct login: status=%(status)d page=%(page)s challenge=%(challenge)s "
+            "captcha=%(captcha)s redirects=%(redirects)d", info,
+        )
+        return resp
+
     @_synchronized
     def login(self) -> None:
         self._check_cooldown()
         try:
-            resp = self._session.post(
-                _LOGIN_URL,
-                data={
-                    "login_username": self._username,
-                    "login_password": self._password,
-                    "login": "Вход",
-                },
-                timeout=15,
-                allow_redirects=True,
-            )
+            resp = self._post_login()
             resp.raise_for_status()
         except requests.RequestException as e:
             status_code = self._http_status_from_exception(e)
@@ -126,7 +146,7 @@ class RutrackerClient:
                     f"Rutracker вернул HTTP {status_code} при авторизации.",
                     f"HTTP {status_code}",
                 )
-            self._raise_with_backoff(f"Не удалось подключиться к rutracker: {e}", "сетевая ошибка")
+            self._raise_with_backoff(f"Не удалось подключиться к rutracker: {type(e).__name__}", "сетевая ошибка")
 
         if "bb_session" not in self._session.cookies:
             if self._has_captcha(resp.text):
@@ -168,6 +188,10 @@ class RutrackerClient:
         remaining = self._cooldown_until - time.monotonic()
         return max(0, int(remaining + 0.999))
 
+    @property
+    def cooldown_active(self) -> bool:
+        return self._cooldown_remaining_seconds() > 0
+
     def _check_cooldown(self) -> None:
         remaining = self._cooldown_remaining_seconds()
         if remaining <= 0:
@@ -193,11 +217,12 @@ class RutrackerClient:
         self._backoff_current_seconds = delay
         self._cooldown_until = time.monotonic() + delay
         self._cooldown_reason = reason
+        logger.info("Rutracker direct cooldown: reason=%s seconds=%d", reason, self._cooldown_remaining_seconds())
         return int(delay + 0.999)
 
     def _raise_with_backoff(self, user_message: str, reason: str) -> None:
         delay = self._set_backoff(reason)
-        raise RutrackerError(f"{user_message}\nПовтор к Rutracker отложен примерно на {delay} сек.")
+        raise RutrackerError(f"{user_message}\nПовтор к Rutracker отложен примерно на {delay} сек.") from None
 
     @staticmethod
     def _http_status_from_exception(error: requests.RequestException) -> int | None:
@@ -211,6 +236,13 @@ class RutrackerClient:
 
     @_synchronized
     def diagnose(self) -> dict:
+        result = self._diagnose()
+        result["login_info"] = dict(self._last_login_info)
+        result["cooldown_seconds"] = self._cooldown_remaining_seconds()
+        result["cooldown_reason"] = self._cooldown_reason if result["cooldown_seconds"] else ""
+        return result
+
+    def _diagnose(self) -> dict:
         """Probe Rutracker step by step and return a structured report.
 
         Keys in the returned dict:
@@ -238,6 +270,7 @@ class RutrackerClient:
             )
             return result
 
+        self._last_login_info = {}
         # Step 1 — can we reach the server at all?
         try:
             idx = self._session.get(_INDEX_URL, timeout=10, allow_redirects=True)
@@ -246,7 +279,7 @@ class RutrackerClient:
             result["page_type"] = self._page_type(idx.text, idx.status_code)
         except requests.ConnectionError as e:
             self._set_backoff("нет соединения")
-            result["error"] = f"Нет соединения с rutracker.org: {e}"
+            result["error"] = f"Нет соединения с rutracker.org: {type(e).__name__}"
             return result
         except requests.Timeout:
             self._set_backoff("таймаут")
@@ -254,7 +287,7 @@ class RutrackerClient:
             return result
         except requests.RequestException as e:
             self._set_backoff("сетевая ошибка")
-            result["error"] = f"Сетевая ошибка: {e}"
+            result["error"] = f"Сетевая ошибка: {type(e).__name__}"
             return result
 
         if result["http_status"] in (403, 503):
@@ -268,20 +301,13 @@ class RutrackerClient:
         # Step 2 — try to log in (always fresh attempt)
         self._logged_in = False
         try:
-            login_resp = self._session.post(
-                _LOGIN_URL,
-                data={
-                    "login_username": self._username,
-                    "login_password": self._password,
-                    "login": "Вход",
-                },
-                timeout=15,
-                allow_redirects=True,
-            )
+            login_resp = self._post_login()
             login_resp.raise_for_status()
         except requests.RequestException as e:
-            self._set_backoff("ошибка авторизации")
-            result["error"] = f"Ошибка при отправке запроса авторизации: {e}"
+            code = self._http_status_from_exception(e)
+            reason = f"HTTP {code}" if code else "ошибка авторизации"
+            self._set_backoff(reason)
+            result["error"] = f"Ошибка запроса авторизации: {reason}"
             return result
 
         login_html = login_resp.text
@@ -328,7 +354,7 @@ class RutrackerClient:
         except requests.RequestException as e:
             status_code = self._http_status_from_exception(e)
             reason = f"HTTP {status_code}" if status_code in (403, 503) else "ошибка поиска"
-            self._raise_with_backoff(f"Ошибка поиска на rutracker: {e}", reason)
+            self._raise_with_backoff(f"Ошибка поиска на rutracker: {reason} ({type(e).__name__})", reason)
 
         page_type = self._page_type(html, resp.status_code)
         if page_type in ("captcha", "blocked"):
@@ -346,7 +372,7 @@ class RutrackerClient:
             except requests.RequestException as e:
                 status_code = self._http_status_from_exception(e)
                 reason = f"HTTP {status_code}" if status_code in (403, 503) else "ошибка поиска"
-                self._raise_with_backoff(f"Ошибка поиска на rutracker: {e}", reason)
+                self._raise_with_backoff(f"Ошибка поиска на rutracker: {reason} ({type(e).__name__})", reason)
 
             page_type = self._page_type(html, resp.status_code)
             if page_type in ("captcha", "blocked"):
@@ -422,7 +448,7 @@ class RutrackerClient:
         except requests.RequestException as e:
             status_code = self._http_status_from_exception(e)
             reason = f"HTTP {status_code}" if status_code in (403, 503) else "ошибка скачивания"
-            self._raise_with_backoff(f"Не удалось скачать torrent-файл: {e}", reason)
+            self._raise_with_backoff(f"Не удалось скачать torrent-файл: {reason} ({type(e).__name__})", reason)
 
         page_type = self._page_type(resp.text[:1000] if resp.content[:3] != b"d8:" else "", resp.status_code)
         if page_type in ("captcha", "blocked"):
@@ -438,7 +464,7 @@ class RutrackerClient:
             except requests.RequestException as e:
                 status_code = self._http_status_from_exception(e)
                 reason = f"HTTP {status_code}" if status_code in (403, 503) else "ошибка скачивания"
-                self._raise_with_backoff(f"Не удалось скачать torrent-файл: {e}", reason)
+                self._raise_with_backoff(f"Не удалось скачать torrent-файл: {reason} ({type(e).__name__})", reason)
 
             page_type = self._page_type(resp.text[:1000] if resp.content[:3] != b"d8:" else "", resp.status_code)
             if page_type in ("captcha", "blocked"):
@@ -517,7 +543,7 @@ class RutrackerClient:
             if status_code in (404, 410):
                 raise RutrackerTopicUnavailable(f"Тема Rutracker {topic_id} недоступна: HTTP {status_code}") from e
             reason = f"HTTP {status_code}" if status_code in (403, 503) else "ошибка страницы темы"
-            self._raise_with_backoff(f"Не удалось получить страницу темы: {e}", reason)
+            self._raise_with_backoff(f"Не удалось получить страницу темы: {reason} ({type(e).__name__})", reason)
 
         page_type = self._page_type(html, resp.status_code)
         if page_type in ("captcha", "blocked"):
@@ -536,7 +562,7 @@ class RutrackerClient:
                 if status_code in (404, 410):
                     raise RutrackerTopicUnavailable(f"Тема Rutracker {topic_id} недоступна: HTTP {status_code}") from e
                 reason = f"HTTP {status_code}" if status_code in (403, 503) else "ошибка страницы темы"
-                self._raise_with_backoff(f"Не удалось получить страницу темы: {e}", reason)
+                self._raise_with_backoff(f"Не удалось получить страницу темы: {reason} ({type(e).__name__})", reason)
 
             page_type = self._page_type(html, resp.status_code)
             if page_type in ("captcha", "blocked"):

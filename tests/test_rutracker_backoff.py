@@ -48,6 +48,48 @@ class RutrackerBackoffTests(unittest.TestCase):
         client._logged_in = True
         return client
 
+    def test_direct_login_logs_safe_challenge_summary_and_reuses_it_during_cooldown(self):
+        response = FakeResponse(status_code=403, text="<title>Just a moment...</title> captcha private-body")
+        response.history = [FakeResponse(status_code=302)]
+        session = SequenceSession([response])
+        session.cookies["other"] = "private-cookie"
+        client = self._client(session)
+        with self.assertLogs("tg_torrent_drop", level="INFO") as logs:
+            with self.assertRaisesRegex(RutrackerError, "HTTP 403"):
+                client.login()
+            result = client.diagnose()
+        self.assertEqual(session.post_calls, 1)
+        self.assertEqual(session.get_calls, 0)
+        self.assertEqual(result["login_info"], {
+            "status": 403, "page": "blocked", "challenge": True, "captcha": True, "redirects": 1,
+        })
+        self.assertEqual(result["cooldown_reason"], "HTTP 403")
+        self.assertGreater(result["cooldown_seconds"], 0)
+        text = "\n".join(logs.output)
+        self.assertIn("status=403 page=blocked challenge=True captcha=True redirects=1", text)
+        self.assertIn("reason=HTTP 403 seconds=", text)
+        self.assertNotIn("private-", text + str(result))
+
+    def test_diagnostics_separate_homepage_from_failed_login(self):
+        client = self._client(SequenceSession([FakeResponse(), FakeResponse(status_code=403)]))
+        result = client.diagnose()
+        self.assertEqual(result["http_status"], 200)
+        self.assertEqual(result["login_info"]["status"], 403)
+        self.assertFalse(result["login_ok"])
+        self.assertEqual(result["cooldown_reason"], "HTTP 403")
+
+    def test_direct_login_success_after_cooldown_clears_previous_error(self):
+        session = SequenceSession([FakeResponse(), FakeResponse(text="logout")])
+        client = self._client(session)
+        client._last_login_info = {"status": 403}
+        session.cookies["bb_session"] = "private-cookie"
+        result = client.diagnose()
+        self.assertTrue(result["login_ok"])
+        self.assertEqual(result["login_info"]["status"], 200)
+        self.assertEqual(result["login_info"]["page"], "normal")
+        self.assertEqual(result["cooldown_seconds"], 0)
+        self.assertNotIn("private-cookie", str(result))
+
     def test_search_sets_cooldown_after_http_503(self) -> None:
         session = SequenceSession([FakeResponse(status_code=503, text="busy")])
         client = self._client(session)

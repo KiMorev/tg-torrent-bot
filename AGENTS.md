@@ -202,6 +202,8 @@ Tl;dr: **обязательно** локально для серьёзных и�
 - `movie_discovery: loop started — first refresh now, interval=Nh` — старт фонового цикла. Один раз на запуск бота.
 - `movie_discovery: first refresh after startup BEGIN/DONE` — границы самого первого refresh после старта. Между BEGIN и DONE может быть несколько строк refresh/notify.
 - `movie_discovery: refresh started prev_cards=N rutracker_paused=bool jackett=bool` — старт refresh. **`rutracker_paused=True` сразу после старта = вероятная причина «пропавшего» фильма** (cooldown активен → Rutracker не опрашивается → пул карт меньше).
+- `movie_discovery: rutracker direct_enabled=… direct_errors=N jackett_ok=N jackett_reports=N` — ошибки вызовов прямого клиента (включая паузу) и число успешных отчётов индексера RuTracker среди полученных от Jackett. Ноль отчётов означает отсутствие данных.
+- `Rutracker direct login: status=… page=… challenge=… captcha=… redirects=N` — ответ на прямой вход. `Rutracker direct cooldown: reason=… seconds=N` — причина и длительность паузы.
 - `movie_discovery: sources fetched jackett_raw=N rutracker_raw=N accepted=N errors=jackett:N,rutracker:N` — сколько релизов отдали источники, сколько прошло первичные фильтры, какие источники упали с ошибкой.
 - `movie_discovery: cache built cards=N prev_cards=N added=N removed=N top10=[title=kp,…]` — финальный кэш перед записью на диск, состав топ-10. Сравни с предыдущим refresh.
 - `movie_discovery: cards diff added_kp=… removed_kp=…` — точечный diff kp_id. **Главное место для разбора race / transient ошибок.** Если в одном refresh kp_id есть, а в следующем убрался — найди что упало в `sources fetched`.
@@ -218,19 +220,19 @@ Tl;dr: **обязательно** локально для серьёзных и�
 - `movie_discovery: notify start subscribers=N top10_kp=[…]` — начали рассылку, какой топ-10 берётся.
 - `movie_discovery: notify chat=N candidates=N kp_ids=[…]` — что собрался пушить конкретному пользователю (с учётом его notified/shown флагов + consensus C-lite через prev_top10).
 - `movie_discovery: notify chat=N no_new (all top10 already notified/shown)` — нечего пушить, пользователь всё уже видел.
-- `movie_discovery: notify skipped — first refresh after startup` — Layer A защиты от ложных push'ей: на самом первом refresh после рестарта Jackett ещё «холодный», его выдача нестабильна, push подавлен. Следующий регулярный refresh уже пушит нормально.
+- `movie_discovery: notify skipped — first refresh after startup` — Layer A защиты от ложных push'ей: при первом обновлении без сохранённого топ-10 бот ждёт подтверждения. Если есть предыдущая десятка, на старте возможна отправка подтверждённых фильмов.
 - `movie_discovery: notify skipped — degraded refresh` — push подавлен, потому что текущий refresh имеет gating-деградацию (`last_failed_specs` или enabled-indexer failures). Пользователь не получает уведомление по неполному/восполненному снимку.
 - `movie_discovery: notify skipped — regression detected removed_pct=X% prev_top10=N current_common=M` — Layer B: новый top-10 потерял слишком много фильмов из прошлого top-10 (>60%). Признак нестабильного refresh (Jackett прогревается дольше одного цикла / временный сбой одного из источников). Push подавлен целиком.
 - `movie_discovery: notify sent chat=N pushed=N kp_ids=[…]` — успешная отправка, `notified_at` обновлён.
 - `movie_discovery: notify failed chat=N candidates=N kp_ids=[…]` — отправка упала, `notified_at` НЕ обновлён (попробуем ещё раз на следующем рефреше).
-- `movie_discovery: /new render path=command|refresh_callback|open_callback chat=N cache_cards=N top10_kp=[…]` — каждый раз когда пользователь видит `/new`. **Сопоставь kp_ids в `notify sent` и в `/new render path=open_callback` после клика «🎬 Открыть /new»** — если push'нутый kp_id отсутствует в render, баг воспроизвёлся.
-- `movie_discovery: /new render path=refresh_callback chat=N — refreshing now` + `… post_refresh cache_cards=N top10_kp=[…]` — пользователь нажал «🔄 Обновить»; первая строка перед refresh, вторая после. Сравни с предыдущим состоянием.
+- `movie_discovery: /new render path=… chat=N cache_cards=N available=N shown=N confirmed=N delivered=… top10_kp=[…]` — доступные карточки с раздачами, показанные фильмы, пересечение с предыдущей десяткой и результат отправки. При `delivered=False` история показов не меняется. Возможные пути — `command`, `refresh_callback`, `open_callback`, `back`.
+- `movie_discovery: /new render path=open_callback_snapshot` — открытие сохранённого состава уведомления. Его карточки могут отличаться от текущего рейтинга.
 
-**Как использовать для диагностики бага «пушнули, а фильма нет»:**
-1. Найди `notify sent chat=<твой_chat_id>` с kp_id злосчастного фильма.
-2. Найди ближайшую следующую `render path=open_callback chat=<твой_chat_id>` — там видно что лежит в кэше на момент клика.
-3. Если kp_id отсутствует — смотри между этими событиями `refresh started` → `cards diff removed_kp=…` → ищи фильм там.
-4. Сопоставь с `sources fetched`: если в refresh, который удалил фильм, `rutracker_raw=0` или `errors=rutracker:N>0` — это transient ошибка Rutracker после рестарта.
+**Как проверить расхождение списка с уведомлением**
+
+1. Найди `notify sent chat=<твой_chat_id>` с нужным kp_id.
+2. Проверь `render path=open_callback_snapshot` после клика. При отсутствии снимка проверь `render path=open_callback` для того же чата.
+3. Если kp_id отсутствует, сопоставь `cards diff removed_kp`, `sources fetched` и статусы обоих способов доступа к RuTracker между отправкой и открытием.
 
 ### Когда найден новый баг — сюда же
 

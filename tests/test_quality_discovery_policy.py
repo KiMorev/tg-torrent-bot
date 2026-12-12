@@ -91,7 +91,9 @@ class DiscoveryReleaseQualityTests(unittest.TestCase):
     def test_cached_and_quiet_hour_cards_hide_screen_only_movies(self):
         screen_only = card([release(title="Film (2026) TSRip 2160p")])
         good = card([release()], kp_id=2)
-        self.assertEqual(bot._movie_discovery_confirmed_cards({"cards": [screen_only, good]}), [prepare_card_releases(good)])
+        available = bot._movie_discovery_available_cards({"cards": [screen_only, good]})
+        self.assertEqual([item["kp_id"] for item in available], [2])
+        self.assertEqual(available[0]["releases"], good["releases"])
         self.assertEqual(bot._movie_notification_pending_cards({"cards": [screen_only, good]}), [prepare_card_releases(good)])
 
     def test_rebuild_from_saved_releases_cannot_reintroduce_screen_release(self):
@@ -201,7 +203,7 @@ class DiscoveryNotificationQualityTests(unittest.TestCase):
 
     def test_new_release_list_recommends_first_preferred_quality_and_hides_screens(self):
         query = SimpleNamespace(
-            data="new:show:0", message=SimpleNamespace(chat=SimpleNamespace(id=100)),
+            message=SimpleNamespace(chat=SimpleNamespace(id=100)),
             answer=AsyncMock(), edit_message_text=AsyncMock(),
         )
         context = SimpleNamespace(user_data={})
@@ -210,6 +212,7 @@ class DiscoveryNotificationQualityTests(unittest.TestCase):
             release(title="Film 2160p"),
             release(title="Film HDTC 2160p"),
         ])
+        query.data = f"new:show:0:{bot._movie_discovery_card_token(movie)}"
         with (
             patch.object(bot, "_is_allowed", return_value=True),
             patch.object(bot, "_load_movie_discovery_cache", return_value={"cards": [movie]}),

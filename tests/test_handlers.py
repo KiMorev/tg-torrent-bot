@@ -785,6 +785,34 @@ class JackettWarmupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["indexers"]["kinozal"]["fail_streak"], 0)
         jackett.get_last_indexer_statuses.assert_not_called()
 
+    def test_bot_log_redacts_httpx_url_secrets_and_traceback(self):
+        import logging
+        import sys
+
+        try:
+            raise RuntimeError("Cookie: bb_session=hidden-cookie")
+        except RuntimeError:
+            record = logging.LogRecord(
+                "httpx", logging.WARNING, "handler", 1,
+                "POST https://api.telegram.org/bot123456:example-token/getUpdates HTTP 403 %s",
+                ("private-pass",), sys.exc_info(),
+            )
+        with patch.object(bot, "RUTRACKER_PASSWORD", "private-pass"):
+            text = bot._log_handler.format(record)
+        self.assertIn("HTTP 403", text)
+        self.assertNotIn("example-token", text)
+        self.assertNotIn("private-pass", text)
+        self.assertNotIn("hidden-cookie", text)
+        self.assertGreaterEqual(logging.getLogger("httpx").getEffectiveLevel(), logging.WARNING)
+
+    def test_jackett_diagnostics_use_guard_state_without_raw_error(self):
+        entry = {"state": "degraded", "last_checked_at": "2026-12-12T11:26:00+00:00", "last_error": "secret"}
+        with patch.object(bot, "_load_jackett_guard_state", return_value={"indexers": {"rutracker": entry}}):
+            snapshot = bot._jackett_warmup_status_snapshot()
+        self.assertEqual(snapshot["rutracker_state"], "degraded")
+        self.assertEqual(snapshot["rutracker_checked_at"], entry["last_checked_at"])
+        self.assertNotIn("secret", str(snapshot))
+
     def test_movie_discovery_search_uses_returned_statuses_not_side_channel(self):
         class Status:
             indexer_id = "kinozal"
@@ -2303,36 +2331,168 @@ class MovieDiscoveryHandlerTests(unittest.TestCase):
         self.assertEqual(buttons["🔄 Обновить"], "new:refresh")
         self.assertEqual(buttons["✖️ Закрыть"], "new:close")
 
-    def test_unconfirmed_consensus_card_is_hidden_from_new_list(self):
-        cache = {
-            "updated_at": "2026-06-05 12:12",
-            "prev_top10_kp_ids": [1, 2],
+    @staticmethod
+    def _churn_cache():
+        previous = [6385370, 5505674, 5494049, 7077372, 11095481, 7378605, 6712328, 7571548, 12100082, 5437088]
+        current = [5505674, 6712328, 8064588, 7708133, 8063590, 6548103, 570402, 5450043, 5610120, 4510025]
+        return {
+            "prev_top10_kp_ids": previous,
+            "updated_at": "2026-12-12 14:26",
             "cards": [
-                {"title": "Confirmed A", "year": 2026, "kp_id": 1},
-                {"title": "Transient", "year": 2026, "kp_id": 99},
-                {"title": "Confirmed B", "year": 2026, "kp_id": 2},
+                {"kp_id": k, "title": f"Film {k}", "year": 2026,
+                 "releases": [{"title": f"Film {k} WEB-DL 1080p", "source": "jackett"}]}
+                for k in current + [7378605] + list(range(101, 118))
             ],
         }
 
+    def test_new_refresh_shows_ten_of_28_even_when_only_three_old_films_survive(self):
+        cache = self._churn_cache()
+        update = _make_callback_update(chat_id=100, callback_data="new:refresh")
+        with (
+            patch.object(bot, "_is_allowed", return_value=True),
+            patch.object(bot, "_load_movie_discovery_settings", return_value={}),
+            patch.object(bot, "_refresh_movie_discovery_cache", AsyncMock(return_value=cache)),
+            patch.object(bot, "_mark_user_shown_in_new") as shown,
+            self.assertLogs("tg_torrent_drop", level="INFO") as logs,
+        ):
+            asyncio.run(movie_new_refresh_callback(update, _make_context()))
+        self.assertIn("available=28 shown=10 confirmed=2", "\n".join(logs.output))
+        args = update.callback_query.edit_message_text.await_args
+        text = args.args[0]
+        buttons = args.kwargs["reply_markup"].inline_keyboard[:-2]
+        self.assertEqual(len(buttons), 10)
+        self.assertNotIn("Film 7378605", text)
+        shown.assert_called_once()
+        self.assertEqual(shown.call_args.args[0], 100)
+        self.assertEqual([c["kp_id"] for c in shown.call_args.args[1]], [c["kp_id"] for c in cache["cards"][:10]])
+        for i, (row, card) in enumerate(zip(buttons, cache["cards"])):
+            self.assertIn(f"{i + 1}. <b>{card['title']}</b>", text)
+            self.assertIn(card["title"], row[0].text)
+            self.assertEqual(row[0].callback_data, f"new:show:{i}:{bot._movie_discovery_card_token(card)}")
+
+    def test_old_button_recovers_the_same_film_at_rank_eleven_and_back_shows_current_list(self):
+        cache = self._churn_cache()
+        target = cache["cards"][10]
+        token = bot._movie_discovery_card_token(target)
+        update = _make_callback_update(chat_id=100, callback_data=f"new:show:2:{token}")
+        context = _make_context()
+        with (
+            patch.object(bot, "_is_allowed", return_value=True),
+            patch.object(bot, "_load_movie_discovery_cache", return_value=cache),
+            patch.object(bot, "_load_movie_discovery_settings", return_value={}),
+            patch.object(bot, "_mark_user_shown_in_new") as shown,
+            patch.object(bot, "_build_results_text", return_value="results"),
+        ):
+            self.assertEqual(asyncio.run(bot.movie_new_show_releases(update, context)), bot.SEARCH_RESULTS)
+            self.assertIn(target["title"], context.user_data["srch_results"][0]["title"])
+            asyncio.run(bot.movie_new_back(update, context))
+        self.assertEqual(len(shown.call_args.args[1]), 10)
+        text = update.callback_query.edit_message_text.await_args.args[0]
+        self.assertNotIn(target["title"], text)
+        self.assertIn("Film 8064588", text)
+
+    def test_snapshot_compares_against_manual_top_even_if_not_confirmed(self):
+        cache = self._churn_cache()
+        cache["prev_top10_kp_ids"] = [7378605]
+        with patch.object(bot, "_load_movie_discovery_cache", return_value=cache):
+            self.assertTrue(bot._movie_notification_snapshot_changed([cache["cards"][10]]))
+            self.assertFalse(bot._movie_notification_snapshot_changed(cache["cards"][:3]))
+
+    def test_old_index_without_identity_cannot_open_another_film(self):
+        update = _make_callback_update(chat_id=100, callback_data="new:show:0")
+        context = _make_context()
+        with (
+            patch.object(bot, "_is_allowed", return_value=True),
+            patch.object(bot, "_load_movie_discovery_cache", return_value=self._churn_cache()),
+            patch.object(bot, "_load_movie_discovery_settings", return_value={}),
+        ):
+            result = asyncio.run(bot.movie_new_show_releases(update, context))
+        self.assertEqual(result, ConversationHandler.END)
+        self.assertNotIn("srch_results", context.user_data)
+        self.assertIn("Обновите список", update.callback_query.edit_message_text.await_args.args[0])
+
+    def test_refresh_with_direct_pause_keeps_jackett_results_and_logs_sources(self):
+        rt = MagicMock(cooldown_active=True)
+        rt.search.side_effect = bot.RutrackerError("HTTP 403")
+        jackett = MagicMock()
+        jackett.get_indexers.return_value = [{"id": "rutracker"}]
+        status = MagicMock(indexer_id="rutracker", is_ok=True)
+        jackett.search_with_statuses.return_value = ([MagicMock()], [status])
+        previous = self._churn_cache()
+        release = {"source": "jackett", "tracker": "rutracker", "title": "Film WEB-DL 1080p"}
+        with (
+            patch.object(bot, "rutracker_client", rt),
+            patch.object(bot, "jackett_client", jackett),
+            patch.object(bot, "state_store", MagicMock()),
+            patch.object(bot, "_load_movie_discovery_cache", return_value=previous),
+            patch.object(bot, "_load_movie_discovery_settings", return_value={}),
+            patch.object(bot, "_movie_discovery_queries", return_value=["2026 1080p"]),
+            patch.object(bot, "_movie_evaluate_result", return_value=(release, "accepted")),
+            patch.object(bot, "_movie_jackett_date_filter_reason", return_value="accepted"),
+            patch.object(bot, "_movie_discovery_audit_row", return_value={}),
+            patch.object(bot, "_record_jackett_guard_statuses"),
+            patch.object(bot, "_movie_build_cards", return_value={"cards": previous["cards"][:10]}),
+            patch.object(bot, "GPT_ENABLED", False),
+            self.assertLogs("tg_torrent_drop", level="INFO") as logs,
+        ):
+            cache = asyncio.run(bot._refresh_movie_discovery_cache_inner())
+        self.assertEqual(cache["all_releases"], [release])
+        self.assertEqual(cache["prev_top10_kp_ids"], [c["kp_id"] for c in previous["cards"][:10]])
+        self.assertFalse(bot._movie_discovery_cache_has_gating_degradation(cache))
+        self.assertIn("rutracker_paused=True", "\n".join(logs.output))
+        self.assertIn("direct_errors=1 jackett_ok=1 jackett_reports=1", "\n".join(logs.output))
+
+    def test_new_drops_unusable_cards_before_taking_ten(self):
+        cache = self._churn_cache()
+        cache["prev_top10_kp_ids"] = [999]
+        cache["cards"][0]["releases"] = []
+        cache["cards"][1]["releases"] = [{"title": "Film (2026) CAMRip 1080p"}]
+        del cache["cards"][2]["releases"]
+        for n in (28, 10, 3):
+            cache["cards"] = cache["cards"][:n]
+            text = _format_movie_discovery_cache(cache)
+            self.assertEqual(text.count(". <b>Film "), min(10, n - 3))
+            self.assertNotIn("Film 5505674", text)
+
+    def test_long_new_list_keeps_all_titles_and_fits_telegram(self):
+        cache = self._churn_cache()
+        for card in cache["cards"]:
+            card["explanation"] = "é🎬" * 300
         text = _format_movie_discovery_cache(cache)
+        self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
+        for card in cache["cards"][:10]:
+            self.assertIn(card["title"], text)
 
-        self.assertIn("Confirmed A", text)
-        self.assertIn("Confirmed B", text)
-        self.assertNotIn("Transient", text)
+    def test_failed_edit_does_not_mark_new_films_as_shown(self):
+        cache = self._churn_cache()
+        with (
+            patch.object(bot, "_is_allowed", return_value=True),
+            patch.object(bot, "_movie_discovery_enabled", return_value=True),
+            patch.object(bot, "_load_movie_discovery_cache", return_value={}),
+            patch.object(bot, "_load_movie_discovery_settings", return_value={}),
+            patch.object(bot, "_refresh_movie_discovery_cache", AsyncMock(return_value=cache)),
+            patch.object(bot, "_safe_edit_callback", AsyncMock(side_effect=[True, False])),
+            patch.object(bot, "_safe_edit_message", AsyncMock(return_value=False)),
+            patch.object(bot, "_mark_user_shown_in_new") as shown,
+        ):
+            asyncio.run(movie_new_command(_make_message_update(chat_id=100), _make_context()))
+            update = _make_callback_update(chat_id=100, callback_data="new:refresh")
+            asyncio.run(movie_new_refresh_callback(update, _make_context()))
+        shown.assert_not_called()
 
-    def test_confirmed_cards_fill_from_below_raw_top10(self):
-        cache = {
-            "prev_top10_kp_ids": [1, 11],
-            "cards": [
-                {"title": "Confirmed A", "kp_id": 1},
-                {"title": "Transient", "kp_id": 99},
-                {"title": "Confirmed From Below", "kp_id": 11},
-            ],
-        }
-
-        visible = bot._movie_discovery_confirmed_cards(cache)
-
-        self.assertEqual([card["kp_id"] for card in visible], [1, 11])
+    def test_subscription_preserves_movie_buttons_from_original_message(self):
+        update = _make_callback_update(chat_id=100, callback_data="new:subscribe")
+        update.callback_query.edit_message_reply_markup = AsyncMock()
+        original = _movie_discovery_keyboard(self._churn_cache()["cards"])
+        update.callback_query.message.reply_markup = original
+        with patch.object(bot, "_is_allowed", return_value=True), patch.object(bot, "_set_movie_subscription"):
+            for handler, expected in [(bot.movie_new_subscribe_callback, "new:unsubscribe"),
+                                      (bot.movie_new_unsubscribe_callback, "new:subscribe")]:
+                asyncio.run(handler(update, _make_context()))
+                markup = update.callback_query.edit_message_reply_markup.await_args.kwargs["reply_markup"]
+                self.assertEqual(markup.inline_keyboard[:-2], original.inline_keyboard[:-2])
+                self.assertEqual(markup.inline_keyboard[-2][0].callback_data, expected)
+                update.callback_query.message.reply_markup = markup
 
     def test_movie_discovery_text_lists_unique_tracker_abbreviations(self):
         text = _format_movie_discovery_cache({
@@ -2495,7 +2655,7 @@ class MovieDiscoveryHandlerTests(unittest.TestCase):
         ):
             asyncio.run(movie_new_command(update, context))
 
-        text = update.message.reply_text.call_args.args[0]
+        text = update.message.reply_text.call_args.kwargs["text"]
         # The fresh-year card must appear before the old card in the rendered list.
         pos_fresh = text.find("Fresh But Stored Last")
         pos_old = text.find("Old But Stored First")
@@ -2967,6 +3127,7 @@ class PlexEnrichmentTests(unittest.TestCase):
                 "best_quality": "1080p",
                 "best_size": "12 GB",
                 "best_seeders": 50,
+                "releases": [{"title": "WEB-DL 1080p"}],
                 "release_count": 2,
             }],
         }
@@ -2985,6 +3146,7 @@ class PlexEnrichmentTests(unittest.TestCase):
                 "best_quality": "1080p",
                 "best_size": "12 GB",
                 "best_seeders": 50,
+                "releases": [{"title": "WEB-DL 1080p"}],
                 "release_count": 2,
             }],
         }
@@ -3004,6 +3166,7 @@ class PlexEnrichmentTests(unittest.TestCase):
                 "best_quality": "720p",
                 "best_size": "4 GB",
                 "best_seeders": 5,
+                "releases": [{"title": "WEB-DL 1080p"}],
                 "release_count": 1,
             }],
         }
@@ -3022,6 +3185,7 @@ class PlexEnrichmentTests(unittest.TestCase):
                 "best_quality": "1080p",
                 "best_size": "10 GB",
                 "best_seeders": 30,
+                "releases": [{"title": "WEB-DL 1080p"}],
                 "release_count": 1,
             }],
         }
@@ -3039,6 +3203,7 @@ class PlexEnrichmentTests(unittest.TestCase):
                 "best_quality": "1080p",
                 "best_size": "10 GB",
                 "best_seeders": 30,
+                "releases": [{"title": "WEB-DL 1080p"}],
                 "release_count": 1,
             }],
         }
@@ -3058,6 +3223,7 @@ class PlexEnrichmentTests(unittest.TestCase):
                 "best_quality": "1080p",
                 "best_size": "10 GB",
                 "best_seeders": 30,
+                "releases": [{"title": "WEB-DL 1080p"}],
                 "release_count": 1,
             }],
         }
@@ -3242,6 +3408,10 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
             _bot_module._save_movie_discovery_settings = self._orig_save
         self._allowed_patch.stop()
 
+    @staticmethod
+    def _stable_cache(cards):
+        return {"cards": cards, "prev_top10_kp_ids": [c["kp_id"] for c in cards[:10] if c.get("kp_id")]}
+
     def _make_card(
         self,
         title: str,
@@ -3249,7 +3419,7 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         year: int = 2026,
         poster_preview_url: str = "",
     ) -> dict:
-        card = {"title": title, "year": year, "rating": 7.5}
+        card = {"title": title, "year": year, "rating": 7.5, "releases": [{"title": title}]}
         if kp_id is not None:
             card["kp_id"] = kp_id
         if poster_preview_url:
@@ -3266,10 +3436,10 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         }
         self._patch_settings(settings)
         app = AsyncMock()
-        cache = {"cards": [
+        cache = self._stable_cache([
             self._make_card("Старый фильм", kp_id=1),
             self._make_card("Новый фильм", kp_id=2),
-        ]}
+        ])
         with unittest.mock.patch("bot._is_in_notification_window", return_value=True):
             await _run_movie_discovery_notifications(cache, app)
         app.bot.send_message.assert_called_once()
@@ -3286,7 +3456,7 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         }
         self._patch_settings(settings)
         app = AsyncMock()
-        cache = {"cards": [self._make_card("Совсем новый", kp_id=42)]}
+        cache = self._stable_cache([self._make_card("Совсем новый", kp_id=42)])
         with unittest.mock.patch("bot._is_in_notification_window", return_value=True):
             await _run_movie_discovery_notifications(cache, app)
         seen = settings.get("movie_seen_by_user", {}).get("100", {})
@@ -3300,10 +3470,10 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         }
         self._patch_settings(settings)
         app = AsyncMock()
-        cache = {"cards": [
+        cache = self._stable_cache([
             self._make_card("Фильм 1", kp_id=1),
             self._make_card("Фильм 2", kp_id=2),
-        ]}
+        ])
         with unittest.mock.patch("bot._is_in_notification_window", return_value=True):
             await _run_movie_discovery_notifications(cache, app)
         kwargs = app.bot.send_message.call_args.kwargs
@@ -3317,10 +3487,10 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         }
         self._patch_settings(settings)
         app = AsyncMock()
-        cache = {"cards": [
+        cache = self._stable_cache([
             self._make_card("Raw tracker only"),
             self._make_card("KP enriched", kp_id=2),
-        ]}
+        ])
         with unittest.mock.patch("bot._is_in_notification_window", return_value=True):
             await _run_movie_discovery_notifications(cache, app)
         kwargs = app.bot.send_message.call_args.kwargs
@@ -3334,10 +3504,10 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         }
         self._patch_settings(settings)
         app = AsyncMock()
-        cache = {"cards": [
+        cache = self._stable_cache([
             self._make_card("Plexed", kp_id=1),
             self._make_card("Fresh", kp_id=2),
-        ]}
+        ])
 
         def enrich(cards):
             for card in cards:
@@ -3365,7 +3535,7 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         cards = [self._make_card(f"Старый {i}", kp_id=i) for i in range(10)]
         cards.append(self._make_card("Вне топ10 #1", kp_id=100))
         cards.append(self._make_card("Вне топ10 #2", kp_id=101))
-        cache = {"cards": cards}
+        cache = self._stable_cache(cards)
         with unittest.mock.patch("bot._is_in_notification_window", return_value=True):
             await _run_movie_discovery_notifications(cache, app)
         kwargs = app.bot.send_message.call_args.kwargs
@@ -3379,7 +3549,7 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         }
         self._patch_settings(settings)
         app = AsyncMock()
-        cache = {"cards": [self._make_card("Новый", kp_id=1)]}
+        cache = self._stable_cache([self._make_card("Новый", kp_id=1)])
         await _run_movie_discovery_notifications(cache, app)
         app.bot.send_message.assert_not_called()
 
@@ -3391,7 +3561,7 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         }
         self._patch_settings(settings)
         app = AsyncMock()
-        cache = {"cards": [self._make_card("Новый", kp_id=1)]}
+        cache = self._stable_cache([self._make_card("Новый", kp_id=1)])
         with unittest.mock.patch("bot._is_in_notification_window", return_value=False):
             await _run_movie_discovery_notifications(cache, app)
         app.bot.send_message.assert_not_called()
@@ -3410,7 +3580,7 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         }
         self._patch_settings(settings)
         app = AsyncMock()
-        cache = {"cards": []}
+        cache = self._stable_cache([])
         with unittest.mock.patch("bot._is_in_notification_window", return_value=True):
             await _run_movie_discovery_notifications(cache, app)
 
@@ -3426,7 +3596,7 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         self._patch_settings(settings)
         app = AsyncMock()
         app.bot.send_message = AsyncMock(side_effect=bot.Forbidden("blocked"))
-        cache = {"cards": [self._make_card("Blocked", kp_id=1)]}
+        cache = self._stable_cache([self._make_card("Blocked", kp_id=1)])
 
         with unittest.mock.patch("bot._is_in_notification_window", return_value=True):
             for _ in range(bot._MOVIE_NOTIFICATION_MAX_FAILURES):
@@ -3441,7 +3611,7 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
             "movie_seen_by_user": {},
         }
         app = AsyncMock()
-        cache = {"cards": [self._make_card(f"Movie {i}", kp_id=i) for i in range(1, 6)]}
+        cache = self._stable_cache([self._make_card(f"Movie {i}", kp_id=i) for i in range(1, 6)])
         with (
             unittest.mock.patch("bot._load_movie_discovery_settings", side_effect=lambda: settings) as load,
             unittest.mock.patch("bot._save_movie_discovery_settings"),
@@ -3463,7 +3633,7 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         }
         self._patch_settings(settings)
         app = AsyncMock()
-        cache = {"cards": [self._make_card("Новый", kp_id=1)]}
+        cache = self._stable_cache([self._make_card("Новый", kp_id=1)])
         with unittest.mock.patch("bot._is_in_notification_window", return_value=True):
             await _run_movie_discovery_notifications(cache, app)
         keyboard = app.bot.send_message.call_args.kwargs["reply_markup"]
@@ -3480,10 +3650,10 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         app = AsyncMock()
         app.bot.send_photo = AsyncMock()
         app.bot.send_message = AsyncMock()
-        cache = {"cards": [
+        cache = self._stable_cache([
             self._make_card("Постерный", kp_id=1, poster_preview_url="https://img.example/poster.jpg"),
             self._make_card("Второй", kp_id=2),
-        ]}
+        ])
         with unittest.mock.patch("bot._is_in_notification_window", return_value=True):
             await _run_movie_discovery_notifications(cache, app)
 
@@ -3504,7 +3674,7 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         app = AsyncMock()
         card = self._make_card("Country Film", kp_id=1)
         card["countries"] = ["USA"]
-        cache = {"cards": [card]}
+        cache = self._stable_cache([card])
         with unittest.mock.patch("bot._is_in_notification_window", return_value=True):
             await _run_movie_discovery_notifications(cache, app)
 
@@ -3520,9 +3690,9 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         app = AsyncMock()
         app.bot.send_photo = AsyncMock(side_effect=RuntimeError("photo failed"))
         app.bot.send_message = AsyncMock()
-        cache = {"cards": [
+        cache = self._stable_cache([
             self._make_card("Постерный", kp_id=1, poster_preview_url="https://img.example/poster.jpg"),
-        ]}
+        ])
         with unittest.mock.patch("bot._is_in_notification_window", return_value=True):
             await _run_movie_discovery_notifications(cache, app)
 
@@ -3538,7 +3708,7 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         }
         self._patch_settings(settings)
         app = AsyncMock()
-        cache = {"cards": [self._make_card("X", kp_id=42)]}
+        cache = self._stable_cache([self._make_card("X", kp_id=42)])
         with (
             unittest.mock.patch("bot._is_in_notification_window", return_value=True),
             unittest.mock.patch("bot.ALLOWED_CHAT_IDS", {100, 200}),
@@ -3560,7 +3730,7 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         self._patch_settings(settings)
         app = AsyncMock()
         card = self._make_card("Новый", kp_id=42)
-        cache = {"cards": [card]}
+        cache = self._stable_cache([card])
         with unittest.mock.patch("bot._is_in_notification_window", return_value=True):
             await _run_movie_discovery_notifications(cache, app)
 
@@ -3577,7 +3747,7 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         }
         self._patch_settings(settings)
         app = AsyncMock()
-        cache = {"cards": [self._make_card(f"Movie {i}", kp_id=i) for i in range(1, 6)]}
+        cache = self._stable_cache([self._make_card(f"Movie {i}", kp_id=i) for i in range(1, 6)])
         with unittest.mock.patch("bot._is_in_notification_window", return_value=True):
             await _run_movie_discovery_notifications(cache, app)
 
@@ -3635,7 +3805,7 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         }
         self._patch_settings(settings)
         app = AsyncMock()
-        cache = {"cards": [self._make_card("X", kp_id=42)]}
+        cache = self._stable_cache([self._make_card("X", kp_id=42)])
         with unittest.mock.patch("bot._is_in_notification_window", return_value=True):
             await _run_movie_discovery_notifications(cache, app)
         app.bot.send_message.assert_not_called()
@@ -3688,6 +3858,7 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         app = AsyncMock()
         cache = {
             "cards": [self._make_card("Preserved", kp_id=42)],
+            "prev_top10_kp_ids": [42],
             "last_failed_specs": [[2026, "1080p"]],
         }
         with unittest.mock.patch("bot._is_in_notification_window", return_value=True):
@@ -3703,6 +3874,7 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         app = AsyncMock()
         cache = {
             "cards": [self._make_card("New", kp_id=42)],
+            "prev_top10_kp_ids": [42],
             "last_failed_indexer_ids_disabled": ["noname-club"],
         }
         with unittest.mock.patch("bot._is_in_notification_window", return_value=True):
@@ -3801,20 +3973,29 @@ class MovieDiscoveryNotificationTests(unittest.IsolatedAsyncioTestCase):
         app.bot.send_message.assert_not_called()
         self.assertEqual(settings.get("movie_seen_by_user", {}).get("100", {}), {})
 
-    async def test_consensus_disabled_when_no_prev_top10(self):
-        """If `prev_top10_kp_ids` is absent (e.g. first refresh ever, fresh
-        install), the consensus filter is bypassed — otherwise the very first
-        refresh on a fresh cache could never push anything."""
-        settings = {
-            "movie_subscriptions": {"100": {}},
-            "movie_seen_by_user": {},
-        }
-        self._patch_settings(settings)
+    async def test_missing_or_empty_previous_top_waits_for_confirmation(self):
+        self._patch_settings({"movie_subscriptions": {"100": {}}})
         app = AsyncMock()
-        cache = {"cards": [self._make_card("Новый", kp_id=1)]}  # no prev_top10_kp_ids
-        with unittest.mock.patch("bot._is_in_notification_window", return_value=True):
+        cache = {"cards": [self._make_card("Новый", kp_id=1)]}
+        with patch.object(bot, "_is_in_notification_window", return_value=True):
             await _run_movie_discovery_notifications(cache, app)
-        app.bot.send_message.assert_called_once()
+            cache["prev_top10_kp_ids"] = []
+            await _run_movie_discovery_notifications(cache, app)
+        app.bot.send_message.assert_not_called()
+
+    async def test_no_push_for_previous_film_now_eleventh(self):
+        settings = {"movie_subscriptions": {"100": {}}, "movie_seen_by_user": {
+            "100": {f"kp:{i}": {"shown_at": "ts"} for i in range(1, 10)}
+        }}
+        self._patch_settings(settings)
+        cache = {"cards": [self._make_card(f"Film {i}", kp_id=i) for i in range(1, 12)],
+                 "prev_top10_kp_ids": list(range(1, 10)) + [11]}
+        with (
+            patch.object(bot, "_is_in_notification_window", return_value=True),
+            patch.object(bot, "_send_movie_notification_push_to_user_result", AsyncMock()) as send,
+        ):
+            await _run_movie_discovery_notifications(cache, AsyncMock())
+        send.assert_not_awaited()
 
 
 class RestoreFirstSeenFromPreviousTests(unittest.TestCase):
@@ -4713,7 +4894,7 @@ class FormatMovieDiscoveryCachePerUserBadgeTests(unittest.TestCase):
         return {"updated_at": "2026-05-16 12:00", "cards": list(cards)}
 
     def _card(self, title: str, kp_id: int | None = None) -> dict:
-        c = {"title": title, "year": 2026, "rating": 7.5}
+        c = {"title": title, "year": 2026, "rating": 7.5, "releases": [{"title": title}]}
         if kp_id is not None:
             c["kp_id"] = kp_id
         return c
