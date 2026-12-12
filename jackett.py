@@ -387,6 +387,8 @@ class JackettClient:
         indexers: list[str] | None = None,
         fetch_limit: int | None = None,
         categories: str = "2000,5000,5070",
+        *,
+        all_results: bool = False,
     ) -> tuple[list[JackettResult], list[JackettIndexerStatus]]:
         """Search Jackett via the JSON API with Tracker[] filtering.
 
@@ -402,7 +404,8 @@ class JackettClient:
 
         If categories yields 0 results the call is retried without the category filter.
         """
-        limit = fetch_limit if fetch_limit is not None else self._max_results
+        # /new needs the whole local response to count and limit each tracker separately.
+        limit = None if all_results else (fetch_limit if fetch_limit is not None else self._max_results)
         # JSON endpoint — supports Tracker[] filtering.
         url = f"{self._base_url}/api/v2.0/indexers/all/results"
 

@@ -11,12 +11,14 @@ Module-level singletons (ds_client, state_store, etc.) are patched per test
 via unittest.mock.patch.object so the real services are never contacted.
 """
 import asyncio
+import json
 import os
 import tempfile
 import unittest
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from telegram.ext import CallbackQueryHandler, ConversationHandler
@@ -30,6 +32,8 @@ os.environ.setdefault("DS_PASSWORD", "testpass")
 os.environ.setdefault("DS_DESTINATION", "video")
 
 import bot
+from jackett import JackettClient, JackettIndexerStatus
+from kinopoisk import DiscoveryKPBudget, DiscoveryKPUnavailable, KinopoiskClient
 from bot import (
     TELEGRAM_ALLOWED_UPDATES,
     TASK_CARD_REFRESH_TASKS,
@@ -3335,9 +3339,257 @@ class MovieSubscriptionKeyboardTests(unittest.TestCase):
         self.assertIn("🔔 Подписаться на /new", buttons)
 
 
+class MovieDiscoveryCoverageTests(unittest.TestCase):
+    def test_four_responses_keep_722_instead_of_400_with_only_four_searches(self):
+        names = ["1337x", "kinozal", "noname-club", "rutracker"]
+        specs = [
+            ("2026 2160p", [51, 30, 14, 5], [54, 30, 48, 50]),
+            ("2026 1080p", [36, 28, 14, 22], [36, 28, 47, 50]),
+            ("2025 2160p", [46, 33, 16, 5], [65, 38, 50, 50]),
+            ("2025 1080p", [35, 37, 10, 18], [39, 37, 50, 50]),
+        ]
+        client = JackettClient("http://jackett.test", "key", max_results=10)
+        client._session = MagicMock()
+        payloads = []
+        enabled = {"kinozal", "rutracker"}
+        old_count = 0
+        for query, prefix, total in specs:
+            rows = []
+            for start, stop in [([0]*4, prefix), (prefix, total)]:
+                for tracker, a, b in zip(names, start, stop):
+                    rows.extend({"Title": f"Test Film {query}", "TrackerId": tracker,
+                                 "Size": 20_000_000_000, "Details": f"https://example.test/{tracker}/{query}/{i}"}
+                                for i in range(a, b))
+            old_count += sum(row["TrackerId"] in enabled for row in rows[:100])
+            statuses = [{"ID": name, "Status": 2, "Results": n}
+                        for name, n in zip(names + ["eztv", "yts"], total + [0, 0])]
+            payloads.append(MagicMock(text=json.dumps({"Results": rows, "Indexers": statuses})))
+        client._session.get.side_effect = payloads + [payloads[0]]
+        client.get_indexers = MagicMock(return_value=[{"id": k} for k in names + ["eztv", "yts"]])
+        cache, report = self._run(client, {}, [q for q, _, _ in specs], enabled)
+        self.assertEqual(client._session.get.call_count, 4)
+        self.assertEqual(old_count, 178)
+        self.assertEqual(report["counts"]["jackett_raw"], 722)
+        self.assertEqual(len(cache["all_releases"]), 722)
+        self.assertEqual(len(bot._movie_rating_releases(cache["all_releases"], enabled)), 333)
+        stats = report["tracker_stats"]
+        self.assertEqual(stats["rutracker"]["received"], 200)
+        self.assertEqual(stats["kinozal"]["received"], 133)
+        self.assertEqual(stats["1337x"]["excluded"] + stats["noname-club"]["excluded"], 389)
+        self.assertEqual(stats["yts"]["failures"], 0)
+        self.assertEqual(stats["eztv"]["received"], 0)
+        self.assertEqual(report["failed_by_query"], {})
+        self.assertEqual(len(client.search("manual", fetch_limit=100)), 100)
+
+    def test_per_indexer_cap_does_not_skip_later_trackers_and_resets_each_query(self):
+        stats = {}
+        for _ in range(2):
+            rows = [SimpleNamespace(tracker=t) for t in ["Kinozal"]*100 + ["kinozal"]*3 + ["rutracker"]*8]
+            limited = list(bot._movie_limited_jackett_results(rows, stats))
+            self.assertEqual(len(limited), 108)
+            self.assertEqual(limited[-1].tracker, "rutracker")
+        self.assertEqual(stats["kinozal"]["limited"], 6)
+        self.assertEqual(stats["kinozal"]["received"], 206)
+
+    def _run(self, client, previous, queries, enabled, unready=()):
+        with (
+            patch.object(bot, "jackett_client", client),
+            patch.object(bot, "rutracker_client", None),
+            patch.object(bot, "kinopoisk_client", None),
+            patch.object(bot, "GPT_ENABLED", False),
+            patch.object(bot, "MOVIE_DISCOVERY_JACKETT_REQUIRE_DATE", False),
+            patch.object(bot, "MOVIE_DISCOVERY_QUALITIES", "2160p,1080p"),
+            patch.object(bot, "_movie_discovery_years", return_value={2025, 2026}),
+            patch.object(bot, "_movie_discovery_queries", return_value=queries),
+            patch.object(bot, "_load_movie_discovery_cache", return_value=previous),
+            patch.object(bot, "_load_movie_discovery_settings",
+                         return_value={"jackett_trackers_enabled": sorted(enabled)}),
+            patch.object(bot, "_save_movie_discovery_cache"),
+            patch.object(bot, "_save_movie_discovery_settings"),
+            patch.object(bot, "_save_movie_discovery_debug") as debug,
+            patch.object(bot, "_enrich_cards_with_plex"),
+            patch.object(bot, "_record_jackett_guard_statuses"),
+            patch.object(bot, "_prune_jackett_guard_state"),
+            patch.object(bot, "_jackett_guard_unready_summary",
+                         return_value={"enabled": unready, "disabled": [], "manual_required": []}),
+        ):
+            cache = asyncio.run(bot._refresh_movie_discovery_cache_inner())
+        return cache, debug.call_args.args[0]
+
+    def test_failed_tracker_restores_only_that_query_and_respects_clean_zero_even_under_guard(self):
+        client = MagicMock()
+        client.get_indexers.return_value = [{"id": "kinozal"}]
+        ok = JackettIndexerStatus("kinozal", "KZ", 2, 0, "")
+        failed = JackettIndexerStatus("kinozal", "KZ", 1, 0, "offline")
+        queries = ["2026 2160p", "2026 1080p"]
+        first = [([SimpleNamespace(title=f"Film {q}", tracker="kinozal", size="20 GB")], [ok])
+                 for q in queries]
+        client.search_with_statuses.side_effect = first + [([], [failed]), ([], [ok]), ([], [ok]), ([], [ok])]
+        prev, _ = self._run(client, {}, queries, {"kinozal"})
+        self.assertEqual(len(prev["all_releases"]), 2)
+        cache, report = self._run(client, prev, queries, {"kinozal"}, ["kinozal"])
+        self.assertEqual(report["failed_by_query"], {queries[0]: ["kinozal"]})
+        self.assertEqual(report["tracker_stats"]["kinozal"]["restored"], 1)
+        self.assertEqual([r["quality"] for r in cache["all_releases"]], ["2160p"])
+        clean, report = self._run(client, cache, queries, {"kinozal"})
+        self.assertEqual(report["tracker_stats"]["kinozal"]["restored"], 0)
+        self.assertEqual(clean["all_releases"], [])
+
+    def test_admin_distinguishes_direct_and_excluded_and_counts_unique_titles(self):
+        counts = {"kinozal": {"received": 4, "accepted": 3}}
+        rows = [dict(tracker=k, movie_title="Film", year=2026, source=source)
+                for k, source in [("kinozal", "jackett")]*2 + [("rutracker", "jackett"), ("rutracker", "rutracker")]]
+        stats = bot._movie_tracker_stats(counts, rows, {"kinozal"})
+        self.assertEqual(stats["kinozal"]["movies"], 1)
+        self.assertEqual(stats["rutracker"]["excluded"], 1)
+        self.assertEqual(stats["@direct"]["movies"], 1)
+        with (patch.object(bot, "MOVIE_DISCOVERY_ENABLED", True),
+              patch.object(bot, "state_store", MagicMock()) as store,
+              patch.object(bot, "_load_movie_discovery_settings", return_value={})):
+            store.load_movie_discovery_cache.return_value = {"tracker_stats": stats}
+            text = bot._format_admin_movie_discovery_details()
+        self.assertIn("RT напрямую", text)
+        self.assertIn("KZ 4 → 3 · 0 · 2 · 0 · 1", text)
+
+
+class MovieDiscoveryBudgetTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = _make_store(tmp.name)
+        self.path = Path(tmp.name) / "movie_discovery_kp_usage.json"
+        self.day = "2026-12-12"
+        self.client = KinopoiskClient("dummy")
+        self.client._session = MagicMock()
+        self.client._session.get.return_value.json.return_value = {"films": [], "description": "Plot"}
+        self.sleep = patch("kinopoisk.time.sleep")
+        self.sleep.start()
+        self.addCleanup(self.sleep.stop)
+
+    def budget(self, limit=450, previous=None):
+        return DiscoveryKPBudget(self.path, self.store, lambda: self.day, limit, previous)
+
+    def test_counts_fallback_synopsis_and_errors_and_resets_at_local_midnight(self):
+        from requests import Timeout
+        budget = self.budget(4)
+        client = self.client.for_discovery(budget)
+        self.assertIsNone(client.search_movie("Фильм", 2026, "Film"))
+        self.assertEqual(client.get_film_synopsis(5), "Plot")
+        self.client._session.get.side_effect = Timeout("test")
+        with self.assertRaises(DiscoveryKPUnavailable):
+            client.search_movie("Other")
+        stats = self.budget(4).snapshot()
+        self.assertEqual((stats["searches"], stats["fallback"], stats["synopsis"], stats["http"]), (2, 1, 1, 4))
+        self.assertEqual(stats["remaining"], 0)
+        self.client._session.get.side_effect = None
+        with self.assertRaises(DiscoveryKPUnavailable):
+            self.client.for_discovery(self.budget(4)).search_movie("Stop")
+        self.assertEqual(self.client._session.get.call_count, 4)
+        self.assertIsNone(self.client.search_movie("Manual"))
+        self.assertEqual(self.client._session.get.call_count, 5)
+        self.day = "2026-12-13"
+        self.assertIsNone(client.search_movie("Next"))
+        self.assertEqual(self.budget(4).snapshot()["http"], 1)
+
+    def test_last_slot_cannot_authorize_second_keyword_or_synopsis(self):
+        budget = self.budget(previous={"date": self.day, "http": 449, "searches": 449})
+        client = self.client.for_discovery(budget)
+        with self.assertRaises(DiscoveryKPUnavailable):
+            client.search_movie("Title", alt_title="ALT")
+        with self.assertRaises(DiscoveryKPUnavailable):
+            client.get_film_synopsis(1)
+        self.assertEqual(self.client._session.get.call_count, 1)
+        self.assertEqual(self.budget().snapshot()["http"], 450)
+        self.assertEqual(self.budget().snapshot()["remaining"], 0)
+
+    def test_legacy_estimate_is_separate_and_survives_restart(self):
+        budget = self.budget(previous={"date": self.day, "searches": 22})
+        self.client.for_discovery(budget).search_movie("Film")
+        stats = self.budget().snapshot()
+        self.assertEqual((stats["legacy_estimate"], stats["http"], stats["remaining"]), (33, 1, 416))
+
+    def test_concurrent_reservations_cannot_cross_the_limit(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def attempt(_):
+            try:
+                self.budget(3).reserve("searches")
+                return True
+            except DiscoveryKPUnavailable:
+                return False
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(sum(pool.map(attempt, range(10))), 3)
+        self.assertEqual(self.budget(3).snapshot()["remaining"], 0)
+
+    def test_tracker_toggle_uses_same_budget_and_preserves_previous_collection_time(self):
+        self.day = datetime.now(bot.DISPLAY_TIMEZONE).date().isoformat()
+        self.budget(1).reserve("searches")
+        release, _ = bot._movie_evaluate_result(
+            SimpleNamespace(title="Test Film 2026 1080p", tracker="kinozal", size="5 GB"),
+            source="jackett", allowed_years={2026}, qualities={"1080p"},
+        )
+        self.assertIsNotNone(release)
+        old = {"updated_at": "2026-12-10 15:00", "all_releases": [release], "kp_cache": {}}
+        with (
+            patch.object(bot, "_load_movie_discovery_cache", return_value=old),
+            patch.object(bot, "_load_movie_discovery_settings", return_value={}),
+            patch.object(bot, "_save_movie_discovery_cache") as save,
+            patch.object(bot, "_enrich_cards_with_plex"),
+            patch.object(bot, "_movie_discovery_refresh_lock", None),
+            patch.object(bot, "kinopoisk_client", self.client),
+            patch.object(bot, "_KP_DISCOVERY_LIMIT", 1),
+            patch.object(bot, "state_store", self.store),
+            patch.object(bot, "STATE_DIR", self.path.parent),
+        ):
+            asyncio.run(bot._recompute_movie_discovery_from_cache())
+        cache = save.call_args.args[0]
+        self.assertEqual(cache["kp_deferred"], 1)
+        self.assertEqual(cache["kp_api_stats"]["remaining"], 0)
+        self.assertEqual(cache["updated_at"], old["updated_at"])
+        self.assertEqual(cache["kp_cache"], {})
+        self.client._session.get.assert_not_called()
+
+    def test_bad_counter_or_write_error_prevents_http(self):
+        self.path.write_text("invalid", encoding="utf-8")
+        with self.assertRaises(DiscoveryKPUnavailable):
+            self.client.for_discovery(self.budget()).search_movie("Film")
+        self.path.unlink()
+        with patch.object(self.store, "save_json_file", side_effect=OSError("disk")):
+            with self.assertRaises(DiscoveryKPUnavailable):
+                self.client.for_discovery(self.budget()).search_movie("Film")
+        self.client._session.get.assert_not_called()
+
+    def test_exhausted_budget_keeps_cached_explanation_and_does_not_cache_empty_synopsis(self):
+        budget = self.budget(0)
+        cache = {"cards": [{"kp_id": 1}, {"kp_id": 2}],
+                 "kp_cache": {"a": {"kp_id": 1, "explanation": "Text"}, "b": {"kp_id": 2}}}
+        with (patch.object(bot, "kinopoisk_client", self.client),
+              patch.object(bot, "gpt_features_explain_movie_card") as gpt):
+            asyncio.run(bot._enrich_top10_with_explanations(cache, budget=budget))
+        gpt.assert_not_called()
+        self.client._session.get.assert_not_called()
+        self.assertEqual(cache["cards"][0]["explanation"], "Text")
+        self.assertNotIn("synopsis", cache["kp_cache"]["b"])
+
+
 class MovieDiscoveryDegradedCacheGuardTests(unittest.TestCase):
     def _cards(self, count: int) -> list[dict]:
         return [{"title": f"Film {idx}", "kp_id": idx} for idx in range(count)]
+
+    def test_degraded_snapshot_cannot_extend_the_recovery_window(self):
+        for stamp, rows in [
+            ("2026-12-11 13:00", []),
+            ("2026-12-12 12:00", [{"restored": True, "discovery_queries": {"test": "2000-01-01T00:00:00Z"}}]),
+        ]:
+            previous = {"cards": self._cards(12), "all_releases": rows, "updated_at": stamp}
+            new = {"cards": self._cards(3), "updated_at": "2026-12-12 13:00"}
+            cache, rejected = bot._movie_discovery_guard_degraded_cache(
+                new, previous, failed_specs=[], failed_enabled=["kinozal"],
+                failed_disabled=[], prev_top10_kp_ids=[1, 2, 3],
+            )
+            self.assertFalse(rejected)
+            self.assertEqual(cache["cards"], new["cards"])
 
     def test_keeps_previous_cache_when_degraded_candidate_shrinks(self):
         previous = {

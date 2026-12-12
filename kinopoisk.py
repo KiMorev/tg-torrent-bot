@@ -5,11 +5,16 @@ All methods are synchronous — call them via asyncio.to_thread() from async cod
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
 import time
+from copy import copy
 from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+from typing import Callable
 
 import requests
 
@@ -33,6 +38,83 @@ _API_BASE = "https://kinopoiskapiunofficial.tech/api"
 
 class KinopoiskError(RuntimeError):
     pass
+
+
+class DiscoveryKPUnavailable(KinopoiskError):
+    """No authoritative answer. Never cache this as a negative match."""
+
+
+class DiscoveryKPBudget:
+    """Single bot process. Reserve each outgoing request durably, even on timeout."""
+
+    def __init__(self, path: Path, store, today: Callable[[], str], limit: int, previous: dict | None):
+        self.path = path
+        self.store = store
+        self.today = today
+        self.limit = limit
+        self.previous = previous if isinstance(previous, dict) else {}
+        self.calls = 0
+        self._blocked_day = None
+
+    @property
+    def blocked(self) -> bool:
+        return self._blocked_day == self.today()
+
+    def _read(self, day: str) -> dict:
+        try:
+            stats = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            stats = self.previous
+        else:
+            if not isinstance(stats, dict) or "http" not in stats:
+                raise ValueError("Invalid daily KP counter")
+        if stats and date.fromisoformat(str(stats.get("date"))) > date.fromisoformat(day):
+            raise ValueError("KP counter is dated in the future")
+        if stats.get("date") != day:
+            stats = {}
+        # The old cache counted logical searches only. Show its estimate separately.
+        legacy = round(int(stats.get("searches", 0)) * 1.5) if "http" not in stats else 0
+        result = {k: stats.get(k, 0) for k in ("searches", "fallback", "synopsis", "http")}
+        if "http" not in stats:
+            result["searches"] = 0  # legacy searches are represented only by the estimate
+        result["legacy_estimate"] = stats.get("legacy_estimate", legacy)
+        if any(type(n) is not int or n < 0 for n in result.values()):
+            raise ValueError("Invalid daily KP counts")
+        return {"date": day, **result}
+
+    def snapshot(self) -> dict:
+        with self.store.lock:
+            day = self.today()
+            try:
+                stats = self._read(day)
+            except (OSError, ValueError, TypeError):
+                logger.warning("KP budget unavailable, disabling /new requests", exc_info=True)
+                return {"date": day, "remaining": 0, "unavailable": True}
+            remaining = max(0, self.limit - stats["http"] - stats["legacy_estimate"])
+            return {**stats, "remaining": remaining}
+
+    def reserve(self, kind: str) -> None:
+        with self.store.lock:
+            day = self.today()
+            if self._blocked_day == day:
+                raise DiscoveryKPUnavailable("KP budget unavailable")
+            stats = self.snapshot()
+            remaining = stats.pop("remaining")
+            if not remaining:
+                self._blocked_day = day
+                logger.warning("KP budget: /new paused for %s", day)
+                raise DiscoveryKPUnavailable("KP budget exhausted or unavailable")
+            stats["http"] += 1
+            stats[kind] += 1
+            try:
+                self.store.save_json_file(self.path, stats, "daily KP usage", strict=True)
+            except (OSError, TypeError, ValueError) as exc:
+                self._blocked_day = day
+                logger.warning("KP budget: could not persist reservation", exc_info=True)
+                raise DiscoveryKPUnavailable("KP counter write failed") from exc
+            self.calls += 1
+            if remaining == 1:
+                self._blocked_day = stats["date"]
 
 
 def extract_kp_id(text: str) -> int | None:
@@ -111,12 +193,28 @@ def _synchronized(method):
 
 class KinopoiskClient:
     def __init__(self, api_key: str) -> None:
+        self._budget: DiscoveryKPBudget | None = None
         self._lock = threading.RLock()
         self._session = requests.Session()
         self._session.headers.update({
             "X-API-KEY": api_key,
             "Content-Type": "application/json",
         })
+
+    def for_discovery(self, budget: DiscoveryKPBudget) -> KinopoiskClient:
+        # Keep the shared session and lock. Other callers never inherit the budget.
+        client = copy(self)
+        client._budget = budget
+        return client
+
+    def _movie_get(self, kind: str, url: str, **kwargs):
+        if self._budget is not None and self._budget.blocked:
+            raise DiscoveryKPUnavailable("KP budget exhausted or unavailable")
+        time.sleep(_KP_REQUEST_INTERVAL)
+        if self._budget is not None:
+            self._budget.reserve(kind)
+            kwargs["allow_redirects"] = False
+        return self._session.get(url, **kwargs)
 
     @_synchronized
     def get_film_synopsis(self, kp_id: int) -> str | None:
@@ -131,16 +229,20 @@ class KinopoiskClient:
         get_film_info but we only need the `description` field, so no
         director lookup or full KinopoiskInfo construction.
         """
-        time.sleep(_KP_REQUEST_INTERVAL)
         try:
-            resp = self._session.get(
+            resp = self._movie_get(
+                "synopsis",
                 f"{_API_BASE}/v2.2/films/{kp_id}",
                 timeout=10,
             )
             resp.raise_for_status()
             data = resp.json()
+            if not isinstance(data, dict) or not isinstance(data.get("description") or "", str):
+                raise ValueError("Unexpected KP synopsis")
         except (requests.RequestException, ValueError, TypeError) as e:
             logger.warning("KP get_film_synopsis failed for kp_id=%s: %s", kp_id, e)
+            if self._budget is not None:
+                raise DiscoveryKPUnavailable("KP synopsis unavailable") from e
             return None
         synopsis = (data.get("description") or "").strip()
         return synopsis or None
@@ -242,39 +344,38 @@ class KinopoiskClient:
             match = self._search_movie_keyword(alt_title, year)
             if match is None:
                 logger.debug("KP alt_title miss, retrying with title %r", title)
-                match = self._search_movie_keyword(title, year)
+                match = self._search_movie_keyword(title, year, fallback=True)
         else:
             match = self._search_movie_keyword(title, year)
         return match
 
     def _search_movie_keyword(
-        self, keyword: str, year: int | None
+        self, keyword: str, year: int | None, *, fallback: bool = False
     ) -> KinopoiskMovieMatch | None:
         """Single keyword search against /v2.1/films/search-by-keyword."""
-        # Throttle: every individual HTTP request gets its own mandatory pause
-        # so bursting N cards at once never triggers the 429 rate limit.
-        time.sleep(_KP_REQUEST_INTERVAL)
         # Do not append year to the keyword — the API does a full-text match and
         # adding a year number often returns zero results (e.g. "Буратино 2026").
         # Year filtering is already applied client-side below.
         try:
-            resp = self._session.get(
+            resp = self._movie_get(
+                "fallback" if fallback else "searches",
                 f"{_API_BASE}/v2.1/films/search-by-keyword",
                 params={"keyword": keyword, "page": 1},
                 timeout=10,
             )
             resp.raise_for_status()
             data = resp.json()
-        except requests.HTTPError as e:
-            logger.warning("KP HTTP error for %r: %s", keyword, e)
-            return None
         except (requests.RequestException, ValueError, TypeError) as e:
-            logger.warning("KP request error for %r: %s", keyword, e)
+            logger.warning("KP HTTP error for %r: %s", keyword, e)
+            if self._budget is not None:
+                raise DiscoveryKPUnavailable("KP search unavailable") from e
             return None
 
-        films = data.get("films") or []
+        films = data.get("films") if isinstance(data, dict) else None
         if not isinstance(films, list):
-            logger.warning("KP unexpected response for %r: %r", keyword, data)
+            logger.warning("KP unexpected response for %r", keyword)
+            if self._budget is not None:
+                raise DiscoveryKPUnavailable("Malformed KP search response")
             return None
 
         logger.debug("KP search %r (year filter=%s) → %d results", keyword, year, len(films))

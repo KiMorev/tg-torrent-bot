@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import os
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -839,12 +840,74 @@ class MediaIntentFilterIntegrationTests(unittest.TestCase):
 
 
 class SupplementReleasesForFailedQueriesTests(unittest.TestCase):
-    """Pinned behaviour for the «year disappears from /new when its
-    query timed out / errored» bug. See _supplement_releases_for_failed_queries."""
+    """Only restore within the original source, query and freshness window."""
+
+    now = datetime(2026, 12, 12, 12, tzinfo=timezone.utc)
+
+    def _supplement(self, *, failed_specs, releases_out, prev_all_releases):
+        rows = prev_all_releases
+        if isinstance(rows, list):
+            rows = [
+                self._old(**row) if isinstance(row, dict) else row
+                for row in rows
+            ]
+        return self._restore(
+            rows, {f"{y} {q}": {"*"} for y, q in failed_specs}, releases_out,
+        )
+
+    def _old(self, **row):
+        data = {"year": 2026, "quality": "1080p", "source": "jackett", "tracker": "kinozal",
+                "published_at": "2026-12-10T00:00:00+00:00", **row}
+        query = f"{data['year']} {data['quality'].lower()}"
+        data.setdefault("title", query)
+        data.setdefault("discovery_queries", {query: self.now.isoformat()})
+        return data
+
+    def _restore(self, old, failed, out, *, hours=1):
+        return bot._supplement_releases_for_failed_queries(
+            failed=failed, releases_out=out, prev_all_releases=old,
+            now=self.now + timedelta(hours=hours), allowed_years={2025, 2026},
+            qualities={"1080p", "2160p"},
+        )
+
+    def test_one_failed_pair_does_not_restore_other_queries_or_trackers(self):
+        old = [self._old(title="A"), self._old(title="B", tracker="rutracker"),
+               self._old(title="C", quality="2160p"), self._old(title="D", year=2025),
+               self._old(title="E", source="rutracker", tracker="rutracker"),
+               self._old(title="F", discovery_queries={}),
+               self._old(title="G", discovery_queries={"2026 1080p": "bad"})]
+        out = []
+        self.assertEqual(self._restore(old, {"2026 1080p": {"kinozal"}}, out), 1)
+        self.assertEqual([r["title"] for r in out], ["A"])
+        self.assertNotIn("restored", old[0])
+
+    def test_fresh_topic_wins_even_after_title_size_and_seed_changes(self):
+        old = self._old(topic_url="https://example.test/t/1", title="Old", size="5 GB", seeders=1)
+        fresh = dict(old, title="Fresh", size="7 GB", seeders=100)
+        out = [fresh]
+        self.assertEqual(self._restore([old], {"2026 1080p": {"kinozal"}}, out), 0)
+        self.assertEqual(out, [fresh])
+
+    def test_repeat_outage_cannot_extend_ttl_or_revive_other_query(self):
+        first = self._old(discovery_queries={"2026 1080p": self.now.isoformat(),
+                                            "2026 2160p": self.now.isoformat()})
+        failures = {"2026 1080p": {"kinozal"}}
+        out = []
+        self.assertEqual(self._restore([first], failures, out, hours=23), 1)
+        self.assertEqual(out[0]["discovery_queries"], {"2026 1080p": self.now.isoformat()})
+        self.assertEqual(self._restore(out, failures, [], hours=24), 0)
+        self.assertEqual(self._restore(out, {"2026 2160p": {"kinozal"}}, [], hours=23), 0)
+
+    def test_direct_and_jackett_outages_are_separate(self):
+        old = [self._old(), self._old(source="rutracker", tracker="rutracker")]
+        for failed, expected in [("*", "jackett"), ("@direct", "rutracker")]:
+            out = []
+            self.assertEqual(self._restore(old, {"2026 1080p": {failed}}, out), 1)
+            self.assertEqual(out[0]["source"], expected)
 
     def test_empty_failed_specs_does_nothing(self):
         releases_out: list[dict] = []
-        n = bot._supplement_releases_for_failed_queries(
+        n = self._supplement(
             failed_specs=[],
             releases_out=releases_out,
             prev_all_releases=[{"year": 2026, "quality": "1080p"}],
@@ -861,7 +924,7 @@ class SupplementReleasesForFailedQueriesTests(unittest.TestCase):
             {"year": 2026, "quality": "1080p", "title": "D 2026 1080p"},
         ]
         releases_out: list[dict] = []
-        n = bot._supplement_releases_for_failed_queries(
+        n = self._supplement(
             failed_specs=[(2026, "1080p")],
             releases_out=releases_out,
             prev_all_releases=prev_all,
@@ -882,7 +945,7 @@ class SupplementReleasesForFailedQueriesTests(unittest.TestCase):
             {"year": 2024, "quality": "1080p"},
         ]
         releases_out: list[dict] = []
-        n = bot._supplement_releases_for_failed_queries(
+        n = self._supplement(
             failed_specs=[(2026, "1080p"), (2025, "1080p")],
             releases_out=releases_out,
             prev_all_releases=prev_all,
@@ -893,7 +956,7 @@ class SupplementReleasesForFailedQueriesTests(unittest.TestCase):
         """Defensive: bad data in prev_all_releases shouldn't crash."""
         prev_all = [None, "garbage", {"year": 2026, "quality": "1080p"}, 42]
         releases_out: list[dict] = []
-        n = bot._supplement_releases_for_failed_queries(
+        n = self._supplement(
             failed_specs=[(2026, "1080p")],
             releases_out=releases_out,
             prev_all_releases=prev_all,
@@ -905,7 +968,7 @@ class SupplementReleasesForFailedQueriesTests(unittest.TestCase):
         different casing — match should be case-insensitive."""
         prev_all = [{"year": 2026, "quality": "1080P"}]
         releases_out: list[dict] = []
-        n = bot._supplement_releases_for_failed_queries(
+        n = self._supplement(
             failed_specs=[(2026, "1080p")],
             releases_out=releases_out,
             prev_all_releases=prev_all,
@@ -913,7 +976,7 @@ class SupplementReleasesForFailedQueriesTests(unittest.TestCase):
         self.assertEqual(n, 1)
 
     def test_does_not_supplement_when_prev_releases_is_not_list(self):
-        n = bot._supplement_releases_for_failed_queries(
+        n = self._supplement(
             failed_specs=[(2026, "1080p")],
             releases_out=[],
             prev_all_releases=None,  # type: ignore

@@ -124,7 +124,7 @@ class JsonStateStore:
                 logger.warning("Failed to load %s; using default", path, exc_info=True)
                 return default
 
-    def save_json_file(self, path: Path, payload: Any, label: str) -> None:
+    def save_json_file(self, path: Path, payload: Any, label: str, *, strict: bool = False) -> None:
         tmp_path: Path | None = None
         with self.lock:
             try:
@@ -139,6 +139,8 @@ class JsonStateStore:
                         tmp_path.unlink(missing_ok=True)
                     except OSError:
                         pass
+                if strict:
+                    raise
                 logger.warning("Failed to save %s", label, exc_info=True)
 
     def append_jsonl_file(self, path: Path, payload: dict, label: str) -> None:

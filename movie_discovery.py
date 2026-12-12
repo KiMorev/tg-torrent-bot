@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
 
+from kinopoisk import DiscoveryKPUnavailable
 from release_quality import is_screen_release, quality_sort_key, result_quality
 
 logger = logging.getLogger("tg_torrent_drop")
@@ -594,6 +595,8 @@ def _kp_cache_store(
     key = _kp_cache_key(title, year)
     if match is not None:
         existing = kp_cache.get(key) if isinstance(kp_cache.get(key), dict) else {}
+        if str(existing.get("kp_id")) != str(match.kp_id):
+            existing = {}
         kp_cache[key] = {
             "kp_id": match.kp_id,
             "title": match.title,
@@ -624,10 +627,12 @@ def prune_kp_cache(
     *,
     now: datetime,
     max_entries: int = 2000,
+    retain_stale: bool = False,
 ) -> dict:
     """Remove stale entries from the KP cache and trim to *max_entries*.
 
-    Entries are expired individually: found entries after 14 days, miss entries
+    Discovery keeps stale entries for rate-limited renewal and fallback.
+    By default entries are expired individually: found entries after 14 days, miss entries
     after 3 days.  After expiry pruning, if more than *max_entries* remain the
     oldest ones (by ``cached_at``) are removed first.
     """
@@ -650,7 +655,7 @@ def prune_kp_cache(
             ttl = int(entry.get("ttl_days") or _KP_CACHE_TTL_FOUND_DAYS)
         else:
             ttl = _KP_CACHE_TTL_MISS_DAYS
-        if (comparable_now - cached_at).days < ttl:
+        if retain_stale or (comparable_now - cached_at).days < ttl:
             pruned[key] = entry
 
     if len(pruned) > max_entries:
@@ -687,6 +692,7 @@ def build_cards(
 
     stale_refresh_count = 0
     kp_searches_this_run = 0
+    kp_deferred = 0
 
     # Parse now_text into a timezone-aware datetime for TTL comparisons
     try:
@@ -741,104 +747,41 @@ def build_cards(
             search_year = card["year"]
             cache_hit, cached = _kp_cache_lookup(kp_cache, search_title, search_year, now_dt)
 
-            if cache_hit:
-                # Fresh cache entry — use it directly
-                if cached and cached.get("kp_id"):
-                    card["kp_id"] = cached["kp_id"]
-                    card["kp_url"] = cached.get("url", "")
-                    card["rating"] = cached.get("rating")
-                    card["kp_votes"] = cached.get("votes")
-                    card["genres"] = cached.get("genres", [])
-                    card["countries"] = cached.get("countries", [])
-                    card["title"] = cached.get("title") or search_title
-                    card["poster_url"] = cached.get("poster_url", "")
-                    card["poster_preview_url"] = cached.get("poster_preview_url", "")
-                    logger.debug("KP cache hit for %r → kp_id=%s", search_title, cached["kp_id"])
-                # cached with kp_id=None means previously not found — skip API call
-            elif cached is not None:
-                # Stale entry: refresh if under per-run cap, else degrade gracefully
-                legacy_country_refresh = bool(cached.get("kp_id") and "countries" not in cached)
-                can_refresh = max_stale_refresh is None or stale_refresh_count < max_stale_refresh
-                if can_refresh:
+            can_refresh = cached is None or max_stale_refresh is None or stale_refresh_count < max_stale_refresh
+            if not cache_hit and can_refresh:
+                if cached is not None:
                     stale_refresh_count += 1
+                try:
                     match = kinopoisk_client.search_movie(
                         search_title, search_year, alt_title=card.get("alt_title", "")
                     )
+                except DiscoveryKPUnavailable:
+                    # An interrupted search (including its alternate keyword) is
+                    # neither an authoritative miss nor a reason to reset TTL.
+                    kp_deferred += 1
+                else:
                     kp_searches_this_run += 1
-                    # GPT validator: ask "does this match feel right?". If it
-                    # says no, discard the match — better to leave the card
-                    # without KP enrichment than show wrong rating/title.
                     if match is not None and kp_match_validator is not None:
                         if not kp_match_validator(search_title, match):
                             match = None
-                    refreshed = False
-                    if match is not None:
-                        year_ok = not (
-                            match.year and match.year not in {card["year"], card["year"] - 1, card["year"] + 1}
-                        )
-                        if year_ok:
-                            _kp_cache_store(kp_cache, search_title, search_year, match, now_text)
-                            refreshed = True
-                            card["kp_id"] = match.kp_id
-                            card["kp_url"] = match.url
-                            card["rating"] = match.rating
-                            card["kp_votes"] = match.votes
-                            card["genres"] = match.genres
-                            card["countries"] = getattr(match, "countries", []) or []
-                            card["title"] = match.title
-                            card["poster_url"] = getattr(match, "poster_url", "") or ""
-                            card["poster_preview_url"] = getattr(match, "poster_preview_url", "") or ""
-                    if not refreshed and legacy_country_refresh:
-                        card["kp_id"] = cached["kp_id"]
-                        card["kp_url"] = cached.get("url", "")
-                        card["rating"] = cached.get("rating")
-                        card["kp_votes"] = cached.get("votes")
-                        card["genres"] = cached.get("genres", [])
-                        card["countries"] = []
-                        card["title"] = cached.get("title") or search_title
-                        card["poster_url"] = cached.get("poster_url", "")
-                        card["poster_preview_url"] = cached.get("poster_preview_url", "")
-                    elif not refreshed:
-                        _kp_cache_store(kp_cache, search_title, search_year, None, now_text)
-                else:
-                    # Per-run cap exhausted — use stale data silently (no user-visible degradation)
-                    logger.debug("KP stale cap hit, using stale data for %r", search_title)
-                    if cached.get("kp_id"):
-                        card["kp_id"] = cached["kp_id"]
-                        card["kp_url"] = cached.get("url", "")
-                        card["rating"] = cached.get("rating")
-                        card["kp_votes"] = cached.get("votes")
-                        card["genres"] = cached.get("genres", [])
-                        card["countries"] = cached.get("countries", [])
-                        card["title"] = cached.get("title") or search_title
-                        card["poster_url"] = cached.get("poster_url", "")
-                        card["poster_preview_url"] = cached.get("poster_preview_url", "")
-                    # cached with kp_id=None: silently skip
-            else:
-                # Not in cache at all — must query API
-                match = kinopoisk_client.search_movie(
-                    search_title, search_year, alt_title=card.get("alt_title", "")
-                )
-                kp_searches_this_run += 1
-                # GPT validator (same as stale-refresh branch above).
-                if match is not None and kp_match_validator is not None:
-                    if not kp_match_validator(search_title, match):
+                    if match is not None and match.year and abs(match.year - search_year) > 1:
                         match = None
-                _kp_cache_store(kp_cache, search_title, search_year, match, now_text)
-                if match is not None:
-                    year_ok = not (
-                        match.year and match.year not in {card["year"], card["year"] - 1, card["year"] + 1}
-                    )
-                    if year_ok:
-                        card["kp_id"] = match.kp_id
-                        card["kp_url"] = match.url
-                        card["rating"] = match.rating
-                        card["kp_votes"] = match.votes
-                        card["genres"] = match.genres
-                        card["countries"] = getattr(match, "countries", []) or []
-                        card["title"] = match.title
-                        card["poster_url"] = getattr(match, "poster_url", "") or ""
-                        card["poster_preview_url"] = getattr(match, "poster_preview_url", "") or ""
+                    legacy_hit = cached and cached.get("kp_id") and "countries" not in cached
+                    if match is not None or not legacy_hit:
+                        _kp_cache_store(kp_cache, search_title, search_year, match, now_text)
+                        cached = kp_cache[_kp_cache_key(search_title, search_year)]
+
+            if cached and cached.get("kp_id"):
+                card.update(
+                    kp_id=cached["kp_id"], kp_url=cached.get("url", ""),
+                    rating=cached.get("rating"), kp_votes=cached.get("votes"),
+                    genres=cached.get("genres", []), countries=cached.get("countries", []),
+                    title=cached.get("title") or search_title,
+                    poster_url=cached.get("poster_url", ""),
+                    poster_preview_url=cached.get("poster_preview_url", ""),
+                )
+                if cached.get("explanation"):
+                    card["explanation"] = cached["explanation"]
 
             # Apply rating filter: reject if rating is below threshold,
             # or if no KP data at all when filter is active (sports, shows, etc.)
@@ -875,5 +818,7 @@ def build_cards(
         "seen_fingerprints": known_fps_dict,
         "kp_cache": kp_cache,
         "kp_searches": kp_searches_this_run,
+        "kp_deferred": kp_deferred,
+        "kp_stale_attempts": stale_refresh_count,
         "cards": cards[:limit],
     }

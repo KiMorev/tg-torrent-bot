@@ -185,7 +185,10 @@ from series_continue import (
     resolve_same_topic_update,
     title_match_key,
 )
-from kinopoisk import KinopoiskError, KinopoiskInfo, KP_URL_RE, extract_kp_id
+from kinopoisk import (
+    DiscoveryKPBudget, DiscoveryKPUnavailable, KinopoiskError,
+    KinopoiskInfo, KP_URL_RE, extract_kp_id,
+)
 from plex import (
     PlexMovie,
     PlexShow,
@@ -252,6 +255,7 @@ from movie_discovery import (
     discovery_years as _movie_discovery_years,
     evaluate_result as _movie_evaluate_result,
     extract_year as _movie_extract_year,
+    fingerprint as _movie_fingerprint,
     is_recent_published_at as _movie_is_recent_published_at,
     movie_key as _movie_card_key,
     normalize_movie_title as _normalize_movie_title,
@@ -432,6 +436,9 @@ YOUTUBE_PLEX_POLL_INTERVAL_SECONDS = settings.youtube_plex_poll_interval_seconds
 
 # kinopoiskapiunofficial.tech free tier: 500 requests/day
 _KP_DAILY_LIMIT = 500
+_KP_DISCOVERY_LIMIT = _KP_DAILY_LIMIT - 50
+_MOVIE_JACKETT_PER_INDEXER = 100
+_MOVIE_RESTORE_TTL = timedelta(hours=24)
 # Max stale KP entries refreshed per discovery run (mirrors movie_discovery._KP_MAX_STALE_REFRESH_PER_RUN)
 _KP_MAX_STALE_REFRESH = 15
 _MOVIE_DISCOVERY_MIN_STABLE_CARDS = 10
@@ -1028,23 +1035,7 @@ async def _jackett_warmup_indexer_pool() -> tuple[list[str], str]:
 
 def _jackett_movie_discovery_search(search_query: str) -> tuple[list[JackettResult], list]:
     assert jackett_client is not None
-    search_with_statuses = getattr(jackett_client, "search_with_statuses", None)
-    if callable(search_with_statuses):
-        response = search_with_statuses(
-            search_query,
-            fetch_limit=JACKETT_FETCH_LIMIT,
-            categories="2000",
-        )
-        if isinstance(response, tuple) and len(response) == 2:
-            results, statuses = response
-            return list(results or []), list(statuses or [])
-        logger.debug("Jackett search_with_statuses returned unexpected shape; falling back to search()")
-    results = jackett_client.search(
-        search_query,
-        fetch_limit=JACKETT_FETCH_LIMIT,
-        categories="2000",
-    )
-    return list(results or []), []
+    return jackett_client.search_with_statuses(search_query, categories="2000", all_results=True)
 
 
 def _jackett_failed_statuses_for_selection(statuses: Iterable, selected_ids: Iterable[str]) -> list:
@@ -1780,20 +1771,32 @@ def _short_admin_datetime(value: object) -> str:
     return dt.strftime("%d.%m %H:%M")
 
 
+def _discovery_kp_budget(cache: dict) -> DiscoveryKPBudget:
+    return DiscoveryKPBudget(
+        STATE_DIR / "movie_discovery_kp_usage.json", state_store,
+        lambda: datetime.now(DISPLAY_TIMEZONE).date().isoformat(),
+        _KP_DISCOVERY_LIMIT, cache.get("kp_api_stats"),
+    )
+
+
+def _discovery_kp_client(budget: DiscoveryKPBudget):
+    if kinopoisk_client is None:
+        return None
+    return kinopoisk_client.for_discovery(budget)
+
+
 def _format_kp_api_stats_line(cache: dict) -> str:
-    """Format the KP API budget line for the admin panel Новинки section."""
     if not KINOPOISK_ENABLED:
         return ""
-    stats = cache.get("kp_api_stats")
-    today = datetime.now(DISPLAY_TIMEZONE).strftime("%Y-%m-%d")
-    if not isinstance(stats, dict) or stats.get("date") != today:
-        return "• KP API сегодня: нет данных"
-    searches = int(stats.get("searches") or 0)
-    http_est = round(searches * 1.5)
-    remaining = max(0, _KP_DAILY_LIMIT - http_est)
+    stats = _discovery_kp_budget(cache).snapshot()
+    if stats.get("unavailable"):
+        return "⚠️ Счётчик КП недоступен. Запросы /new приостановлены."
+    legacy = stats["legacy_estimate"]
+    estimate = f" · до обновления ~{legacy}" if legacy else ""
     return (
-        f"• KP API сегодня: {searches} {_plural(searches, 'поиск', 'поиска', 'поисков')} "
-        f"(~{http_est} HTTP-вызовов) · ~{remaining} из {_KP_DAILY_LIMIT} осталось"
+        f"• КП /new сегодня · HTTP {stats['http']}{estimate} · "
+        f"осталось {stats['remaining']} из {_KP_DISCOVERY_LIMIT}\n"
+        f"• Поисков {stats['searches']} · повторов по названию {stats['fallback']} · описаний {stats['synopsis']}"
     )
 
 
@@ -2074,6 +2077,28 @@ def _format_admin_movie_discovery_details() -> str:
             tracker_line += f" ({len(enabled_sorted)}/{len(known_ids)})"
         lines.append(f"• Трекеры рейтинга: {tracker_line}")
 
+    stats = cache.get("tracker_stats")
+    if isinstance(stats, dict) and stats:
+        stamp = html_module.escape(str(cache.get("tracker_stats_at") or ""))
+        lines.extend(["", f"<b>Раздачи по трекерам</b> {stamp}"])
+        if (cache.get("last_degraded_refresh") or {}).get("rejected"):
+            lines.append("Последняя попытка. В /new сохранён предыдущий список.")
+        lines.append("Получено → прошло фильтры · из кэша · без дублей · исключено · фильмов до КП")
+        for tracker, row in list(stats.items())[:25]:
+            if not isinstance(row, dict):
+                continue
+            label = "RT напрямую" if tracker == "@direct" else html_module.escape(_tracker_abbr(tracker))
+            suffix = f" · ошибок {row['failures']}" if row.get("failures") else ""
+            if row.get("limited"):
+                suffix += f" · сверх лимита {row['limited']}"
+            lines.append(
+                f"• {label} {row.get('received', 0)} → {row.get('accepted', 0)} · "
+                f"{row.get('restored', 0)} · {row.get('after_dedup', 0)} · "
+                f"{row.get('excluded', 0)} · {row.get('movies', 0)}{suffix}"
+            )
+        if len(stats) > 25:
+            lines.append("Остальные трекеры — в файле диагностики /new.")
+
     # KP API section — separate block. Only meaningful if KP is enabled.
     if KINOPOISK_ENABLED:
         kp_stats_line = _format_kp_api_stats_line(cache)
@@ -2085,6 +2110,12 @@ def _format_admin_movie_discovery_details() -> str:
         lines.append("<b>KP API</b>")
         if kp_stats_line:
             lines.append(kp_stats_line)
+        kp_run = cache.get("kp_run")
+        if isinstance(kp_run, dict):
+            lines.append(
+                f"• Последний сбор · HTTP {kp_run.get('http', 0)} · "
+                f"перепроверок {kp_run.get('stale_attempts', 0)} · отложено {kp_run.get('deferred', 0)}"
+            )
         lines.append(f"• Записей в кэше: {total_entries} ({matched} с матчем)")
 
     # Subscriber count (kept here too — operator may want it next to other
@@ -3339,40 +3370,121 @@ def _restore_first_seen_from_previous(
             card["first_seen_at"] = old_ts
 
 
+def _movie_tracker_id(release: dict) -> str:
+    if release.get("source") == "rutracker":
+        return "@direct"
+    return _jackett_guard.normalize_indexer_id(release.get("tracker")) or "unknown"
+
+
+def _movie_release_identity(release: dict) -> tuple:
+    # A newer copy of the same topic supersedes a changed title, size or seed count.
+    topic = release.get("topic_id") or release.get("topic_url")
+    return (_movie_tracker_id(release), str(topic) if topic else _movie_fingerprint(release))
+
+
+def _movie_valid_origins(release: dict, now: datetime) -> dict[str, str]:
+    origins = release.get("discovery_queries")
+    valid = {}
+    if isinstance(origins, dict):
+        for query, timestamp in origins.items():
+            try:
+                age = now.astimezone(timezone.utc) - datetime.fromisoformat(timestamp)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if timedelta(0) <= age < _MOVIE_RESTORE_TTL:
+                valid[query] = timestamp
+    return valid
+
+
 def _supplement_releases_for_failed_queries(
     *,
-    failed_specs: list[tuple[int | None, str]],
+    failed: dict[str, set[str]],
     releases_out: list[dict],
     prev_all_releases: list,
+    now: datetime,
+    allowed_years: set[int],
+    qualities: set[str],
 ) -> int:
-    """Copy releases from `prev_all_releases` into `releases_out` (in place)
-    for every (year, quality) spec that fetched zero results due to errors.
-
-    Superseded in normal flow by _merge_releases_with_previous (Strategy 3
-    always-merges). Kept around so tests and any future targeted-supplement
-    callers still work — by-and-large redundant when always-merge is on.
-
-    Returns the count of supplemented releases.
-    """
-    if not failed_specs or not isinstance(prev_all_releases, list):
+    """Only restore the failed source/query pair, never renew its timestamp."""
+    if not failed or not isinstance(prev_all_releases, list):
         return 0
-    failed_set = set(failed_specs)
+    current = {_movie_release_identity(r) for r in releases_out}
     supplemented = 0
-    for prev_rel in prev_all_releases:
-        if not isinstance(prev_rel, dict):
+    for old in prev_all_releases:
+        if not isinstance(old, dict) or old.get("source") not in {"jackett", "rutracker"}:
             continue
-        rel_year = prev_rel.get("year")
-        rel_quality = (prev_rel.get("quality") or "").lower()
-        if (rel_year, rel_quality) in failed_set:
-            releases_out.append(prev_rel)
-            supplemented += 1
+        tracker = _movie_tracker_id(old)
+        if old.get("year") not in allowed_years or str(old.get("quality")).lower() not in qualities:
+            continue
+        identity = _movie_release_identity(old)
+        if identity in current:
+            continue
+        origins = {}
+        for query, timestamp in _movie_valid_origins(old, now).items():
+            failures = failed.get(query, set())
+            if tracker in failures or (tracker != "@direct" and "*" in failures):
+                origins[query] = timestamp
+        if not origins or is_screen_release(str(old.get("title") or "")):
+            continue
+        if tracker != "@direct" and _movie_jackett_date_filter_reason(old, now) != "accepted":
+            continue
+        releases_out.append({**old, "discovery_queries": origins, "restored": True})
+        current.add(identity)
+        supplemented += 1
     return supplemented
+
+
+def _movie_tracker_stats(
+    counts: dict[str, Counter], releases: list[dict], enabled: set[str] | None,
+) -> dict[str, dict]:
+    """Report the last collection and the distinct title/year candidates before KP."""
+    movies: dict[str, set] = {}
+    rows = {key: dict(values) for key, values in counts.items()}
+    for row in rows.values():
+        for field in ("after_dedup", "restored", "excluded", "movies"):
+            row[field] = 0
+    for release in releases:
+        key = _movie_tracker_id(release)
+        row = rows.setdefault(key, {})
+        row["after_dedup"] = row.get("after_dedup", 0) + 1
+        if release.get("restored"):
+            row["restored"] = row.get("restored", 0) + 1
+        if enabled is not None and key != "@direct" and key not in enabled:
+            row["excluded"] = row.get("excluded", 0) + 1
+        elif release.get("movie_title") and release.get("year"):
+            movies.setdefault(key, set()).add(_movie_card_key(release["movie_title"], release["year"]))
+    for key, row in rows.items():
+        row["movies"] = len(movies.get(key, ()))
+        for field in ("received", "limited", "accepted", "restored", "after_dedup", "excluded", "failures"):
+            row.setdefault(field, 0)
+    return dict(sorted(rows.items()))
+
+
+def _movie_rating_releases(releases: list[dict], enabled: set[str] | None) -> list[dict]:
+    return [
+        r for r in releases
+        if enabled is None or r.get("source") != "jackett" or _movie_tracker_id(r) in enabled
+    ]
+
+
+def _movie_limited_jackett_results(results: list, counts: dict[str, Counter]):
+    per_query = Counter()
+    for result in results:
+        tracker = _jackett_guard.normalize_indexer_id(getattr(result, "tracker", "")) or "unknown"
+        stats = counts.setdefault(tracker, Counter())
+        stats["received"] += 1
+        per_query[tracker] += 1
+        if per_query[tracker] > _MOVIE_JACKETT_PER_INDEXER:
+            stats["limited"] += 1
+            continue
+        yield result
 
 
 async def _refresh_movie_discovery_cache(
     max_stale_kp_refresh: int | None = _KP_MAX_STALE_REFRESH,
     *,
     force_refresh: bool = False,
+    invalidate_kp: bool = False,
 ) -> dict:
     global _movie_discovery_refresh_lock, _movie_discovery_refresh_current_mode
     global _movie_discovery_refresh_last_mode, _movie_discovery_refresh_last_finished_at
@@ -3384,7 +3496,7 @@ async def _refresh_movie_discovery_cache(
     async with _movie_discovery_refresh_lock:
         now_monotonic = time.monotonic()
         can_reuse = (
-            not force_refresh
+            not force_refresh and not invalidate_kp
             and _movie_discovery_refresh_last_finished_at
             and now_monotonic - _movie_discovery_refresh_last_finished_at < _MOVIE_DISCOVERY_REFRESH_COALESCE_SECONDS
             and _movie_discovery_refresh_covers(_movie_discovery_refresh_last_mode, mode)
@@ -3396,6 +3508,13 @@ async def _refresh_movie_discovery_cache(
                 _movie_discovery_refresh_last_mode,
             )
             return _load_movie_discovery_cache()
+
+        if invalidate_kp:
+            previous = _load_movie_discovery_cache()
+            for entry in (previous.get("kp_cache") or {}).values():
+                if isinstance(entry, dict):
+                    entry["cached_at"] = "2000-01-01T00:00:00+00:00"
+            _save_movie_discovery_cache(previous)
 
         _movie_discovery_refresh_current_mode = mode
         try:
@@ -3453,6 +3572,8 @@ def _movie_discovery_admin_refresh_wait_note(refresh_kind: str) -> str:
 def _movie_discovery_cache_has_gating_degradation(cache: dict) -> bool:
     specs = cache.get("last_failed_specs")
     enabled = cache.get("last_failed_indexer_ids")
+    if cache.get("kp_deferred") and (cache.get("last_degraded_refresh") or {}).get("rejected"):
+        return True
     return bool(specs if isinstance(specs, list) else []) or bool(
         enabled if isinstance(enabled, list) else []
     )
@@ -3488,12 +3609,26 @@ def _movie_discovery_guard_degraded_cache(
 
     previous_cards_count = len(previous.get("cards") or [])
     new_cards_count = len(cache.get("cards") or [])
-    degraded_for_rating = bool(failed_specs or failed_enabled)
+    degraded_for_rating = bool(failed_specs or failed_enabled or cache.get("kp_deferred"))
     keep_previous = _movie_discovery_should_keep_previous_cache(
         degraded_for_rating=degraded_for_rating,
         previous_cards_count=previous_cards_count,
         new_cards_count=new_cards_count,
     )
+    if keep_previous and previous.get("updated_at") and cache.get("updated_at"):
+        # A rejected snapshot keeps its original date, including during repeated outages.
+        try:
+            age = datetime.fromisoformat(cache["updated_at"]) - datetime.fromisoformat(previous["updated_at"])
+            keep_previous = timedelta(0) <= age < _MOVIE_RESTORE_TTL
+        except (ValueError, TypeError):
+            keep_previous = False
+    if keep_previous:
+        # A recently rebuilt snapshot may itself contain older restored rows.
+        now = datetime.now(DISPLAY_TIMEZONE)
+        keep_previous = not any(
+            isinstance(row, dict) and row.get("restored") and not _movie_valid_origins(row, now)
+            for row in previous.get("all_releases") or []
+        )
     if not keep_previous:
         if degraded_for_rating:
             cache["last_degraded_refresh"] = {
@@ -3510,7 +3645,7 @@ def _movie_discovery_guard_degraded_cache(
     preserved["last_failed_indexer_ids"] = failed_enabled
     preserved["last_failed_indexer_ids_disabled"] = failed_disabled
     preserved["prev_top10_kp_ids"] = prev_top10_kp_ids
-    for carried_key in ("kp_api_stats", "kp_cache"):
+    for carried_key in ("kp_api_stats", "kp_cache", "kp_deferred"):
         if carried_key in cache:
             preserved[carried_key] = cache[carried_key]
     preserved["last_degraded_refresh"] = {
@@ -3588,20 +3723,10 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
     reason_counts = Counter()
     source_counts = Counter()
 
-    # Track which (year, quality) query specs ended up with errors AND no
-    # results. For those, we'll supplement from the previous cache after the
-    # loop instead of letting a partial fetch silently overwrite the good
-    # state (the «2026 1080p timed out, 2025 1080p worked → /new becomes
-    # all-2025» bug). One key per query string so we can also handle the
-    # multi-quality case (1080p+2160p).
     failed_query_specs: list[tuple[int | None, str]] = []
-    # Per-indexer failure tracking via Jackett's `Indexers` field (Error or
-    # Unknown with no results). Union across all queries — if any query saw an indexer
-    # fail, we'll supplement its prev releases. This catches the case where
-    # Jackett OVERALL responded fine but a specific indexer was silently
-    # broken or returned a degraded snapshot — exactly the «cards=23,
-    # added=12, removed=19» churn observed in production.
     failed_indexer_ids: set[str] = set()
+    failed_by_query: dict[str, set[str]] = {}
+    tracker_counts: dict[str, Counter] = {}
     jackett_rt_statuses: list[bool] = []
 
     for search_query in queries:
@@ -3613,33 +3738,32 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
             query_year = None
         query_quality = parts[1].lower() if len(parts) > 1 else ""
 
-        query_had_error = False
-        query_had_results = False
+        failed = failed_by_query.setdefault(search_query, set())
 
         if jackett_client is not None:
             try:
                 results, statuses = await asyncio.to_thread(_jackett_movie_discovery_search, search_query)
                 source_counts["jackett_raw"] += len(results)
-                # Surface per-indexer statuses from this Jackett response.
-                # Each entry tells us whether a specific indexer succeeded,
-                # failed, or returned 0 results. We aggregate failures across
-                # all queries so the post-loop supplement step can fill in
-                # just the missing trackers from prev cache.
+                received_at = datetime.now(DISPLAY_TIMEZONE).isoformat()
                 _record_jackett_guard_statuses(statuses, source="movie_discovery", query=search_query)
                 for st in statuses:
-                    if _jackett_guard.normalize_indexer_id(st.indexer_id) == "rutracker":
+                    tracker = _jackett_guard.normalize_indexer_id(st.indexer_id)
+                    stats = tracker_counts.setdefault(tracker, Counter())
+                    if tracker == "rutracker":
                         jackett_rt_statuses.append(st.is_ok)
                     if st.is_ok:
                         # Successful search (including zero matches), or
                         # usable results despite the reported status.
                         continue
-                    failed_indexer_ids.add(_jackett_guard.normalize_indexer_id(st.indexer_id))
+                    failed_indexer_ids.add(tracker)
+                    failed.add(tracker)
+                    stats["failures"] += 1
                     logger.warning(
                         "movie_discovery: Jackett indexer %r failed for %r "
                         "(status=%d results=%d error=%r) — will supplement from prev",
                         st.indexer_id, search_query, st.status, st.results, st.error[:120],
                     )
-                for result in results:
+                for result in _movie_limited_jackett_results(results, tracker_counts):
                     release, reason = _movie_evaluate_result(
                         result,
                         source="jackett",
@@ -3654,14 +3778,18 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
                     reason_counts[f"jackett:{reason}"] += 1
                     audit_rows.append(_movie_discovery_audit_row(search_query, "jackett", result, release, reason))
                     if release:
+                        tracker_counts.setdefault(_movie_tracker_id(release), Counter())["accepted"] += 1
+                        release["discovery_queries"] = {search_query: received_at}
                         releases.append(release)
-                        query_had_results = True
             except JackettError:
                 logger.warning("Movie discovery Jackett search failed: %s", search_query, exc_info=True)
                 reason_counts["jackett:error"] += 1
-                query_had_error = True
+                failed.add("*")
+                for tracker in current_tracker_ids:
+                    tracker_counts.setdefault(tracker, Counter())["failures"] += 1
 
         if rutracker_client is not None:
+            direct_stats = tracker_counts.setdefault("@direct", Counter())
             try:
                 results = await asyncio.to_thread(
                     rutracker_client.search,
@@ -3669,6 +3797,8 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
                     torrent_age_days=MOVIE_DISCOVERY_RUTRACKER_TM,
                 )
                 source_counts["rutracker_raw"] += len(results)
+                direct_stats["received"] += len(results)
+                received_at = datetime.now(DISPLAY_TIMEZONE).isoformat()
                 for result in results:
                     release, reason = _movie_evaluate_result(
                         result,
@@ -3679,28 +3809,23 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
                     reason_counts[f"rutracker:{reason}"] += 1
                     audit_rows.append(_movie_discovery_audit_row(search_query, "rutracker", result, release, reason))
                     if release:
+                        release["discovery_queries"] = {search_query: received_at}
+                        direct_stats["accepted"] += 1
                         releases.append(release)
-                        query_had_results = True
             except RutrackerError:
                 logger.warning("Movie discovery Rutracker search failed: %s", search_query, exc_info=True)
                 reason_counts["rutracker:error"] += 1
-                query_had_error = True
+                direct_stats["failures"] += 1
+                # A healthy Jackett response (even zero hits) is authoritative.
+                if jackett_client is None or "*" in failed:
+                    failed.add("@direct")
 
-        # If a query had ANY upstream error AND 0 accepted results, that's
-        # a SUSPICIOUS empty (probably the «year ABC» fetch was broken, not
-        # genuinely empty). Distinguish from clean-zero (no errors, just
-        # nothing to find) which we leave alone.
-        if query_had_error and not query_had_results and query_year is not None:
+        if "*" in failed or "@direct" in failed:
             failed_query_specs.append((query_year, query_quality))
-            logger.warning(
-                "movie_discovery: query %r had errors and 0 accepted results — "
-                "will supplement from prev cache to avoid losing year=%s/quality=%s",
-                search_query, query_year, query_quality,
-            )
+            logger.warning("movie_discovery: query %r unavailable sources=%s", search_query, sorted(failed))
 
     guard_unready = _jackett_guard_unready_summary(enabled_ids, guard_pool_ids)
     guard_unready_indexer_ids = set(guard_unready["enabled"]) | set(guard_unready["disabled"])
-    indexers_to_supplement = failed_indexer_ids | guard_unready_indexer_ids
     if guard_unready_indexer_ids:
         logger.info(
             "movie_discovery: Jackett guard marks indexers unready enabled=%s disabled=%s manual=%s",
@@ -3709,42 +3834,18 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
             guard_unready["manual_required"] or "none",
         )
 
-    # Per-indexer aware supplement: for each Jackett indexer that this
-    # refresh's response marks as failed, or that Guardian still considers
-    # unready, take the prev refresh's releases that came FROM that tracker.
-    # A current successful Indexers status records recovery before this point,
-    # so recovered indexers are not supplemented here.
-    if indexers_to_supplement or failed_query_specs:
-        prev_for_supplement = _load_movie_discovery_cache()
-        prev_all = prev_for_supplement.get("all_releases") or []
-        supplemented = 0
-        if indexers_to_supplement and isinstance(prev_all, list):
-            # Match prev releases by tracker field — those came from indexers
-            # that just failed in the current refresh or are still guarded.
-            failed_indexer_set = set(indexers_to_supplement)
-            for prev_rel in prev_all:
-                if not isinstance(prev_rel, dict):
-                    continue
-                tracker = (prev_rel.get("tracker") or "").lower()
-                if tracker in failed_indexer_set:
-                    releases.append(prev_rel)
-                    supplemented += 1
-        # Backwards-compat: also supplement for (year, quality) specs where
-        # NO source returned anything at all (covers Jackett-process-down case
-        # where we don't have per-indexer info — supplement everything for
-        # those year-quality combos).
-        if failed_query_specs:
-            supplemented += _supplement_releases_for_failed_queries(
-                failed_specs=failed_query_specs,
-                releases_out=releases,
-                prev_all_releases=prev_all,
-            )
+    # Guardian still gates readiness and notifications, but only the current
+    # search response can identify which query's releases need restoration.
+    failed_by_query = {q: ids for q, ids in failed_by_query.items() if ids}
+    if failed_by_query:
+        supplemented = _supplement_releases_for_failed_queries(
+            failed=failed_by_query, releases_out=releases,
+            prev_all_releases=_prev_for_log.get("all_releases") or [],
+            now=datetime.now(DISPLAY_TIMEZONE), allowed_years=allowed_years, qualities=set(qualities),
+        )
         logger.info(
-            "movie_discovery: supplemented %d releases from prev cache "
-            "(failed_indexers=%s guard_unready=%s failed_specs=%s)",
-            supplemented, failed_indexer_ids or "none",
-            guard_unready_indexer_ids or "none",
-            failed_query_specs or "none",
+            "movie_discovery: supplemented %d releases from prev cache failed_by_query=%s",
+            supplemented, failed_by_query,
         )
 
     logger.info(
@@ -3763,7 +3864,11 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
 
     by_fingerprint = {}
     for release in releases:
-        key = "|".join(str(release.get(part, "") or "") for part in ("source", "tracker", "topic_id", "topic_url", "title", "size"))
+        key = _movie_fingerprint(release)
+        if key in by_fingerprint:
+            release["discovery_queries"] = {
+                **by_fingerprint[key]["discovery_queries"], **release["discovery_queries"],
+            }
         by_fingerprint[key] = release
 
     all_releases = [
@@ -3784,13 +3889,13 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
     prev_kp_cache: dict = (
         previous["kp_cache"] if isinstance(previous.get("kp_cache"), dict) else {}
     )
-    prev_kp_cache = _movie_prune_kp_cache(prev_kp_cache, now=now)
+    prev_kp_cache = _movie_prune_kp_cache(prev_kp_cache, now=now, retain_stale=True)
+    budget = _discovery_kp_budget(previous)
+    discovery_client = _discovery_kp_client(budget)
 
-    # Filter releases for card building by enabled trackers
-    if enabled_ids is not None:
-        build_releases = [r for r in all_releases if r.get("source") != "jackett" or r.get("tracker") in enabled_ids]
-    else:
-        build_releases = all_releases
+    build_releases = _movie_rating_releases(all_releases, enabled_ids)
+    tracker_stats = _movie_tracker_stats(tracker_counts, all_releases, enabled_ids)
+    logger.info("movie_discovery: tracker_stats=%s", tracker_stats)
 
     cache = await asyncio.to_thread(
         _movie_build_cards,
@@ -3799,7 +3904,7 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
         known_fingerprints=known,
         limit=MOVIE_DISCOVERY_LIMIT,
         min_kp_rating=MOVIE_DISCOVERY_MIN_KP_RATING,
-        kinopoisk_client=kinopoisk_client,
+        kinopoisk_client=discovery_client,
         kp_cache=prev_kp_cache,
         kp_match_validator=_gpt_validate_kp_match,
         max_stale_refresh=max_stale_kp_refresh,
@@ -3813,15 +3918,8 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
     _enrich_cards_with_plex(cache.get("cards") or [])
     cache["all_releases"] = all_releases
 
-    # Accumulate daily KP API search counter
-    kp_searches_this_run = int(cache.get("kp_searches") or 0)
-    today_str = now.strftime("%Y-%m-%d")
-    prev_stats = previous.get("kp_api_stats")
-    if isinstance(prev_stats, dict) and prev_stats.get("date") == today_str:
-        searches_today = int(prev_stats.get("searches") or 0) + kp_searches_this_run
-    else:
-        searches_today = kp_searches_this_run
-    cache["kp_api_stats"] = {"date": today_str, "searches": searches_today}
+    kp_deferred = cache.get("kp_deferred", 0)
+    stale_attempts = cache.get("kp_stale_attempts", 0)
 
     # Diagnostic: log cards diff vs previous cache. This is the smoking-gun line
     # for the cold-start /new bug — shows which kp_ids appeared/disappeared between
@@ -3906,12 +4004,17 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
             failed_enabled_payload or "none",
         )
 
+    cache["tracker_stats"] = tracker_stats
+    cache["tracker_stats_at"] = now_text
     # PR2: enrich top-10 cards with GPT explanations + KP synopsis.
     # Runs synchronously but each call is bounded (~2-3 sec) and cached
     # forever in kp_cache, so steady-state cost is near-zero.
     if GPT_ENABLED:
-        await _enrich_top10_with_explanations(cache)
+        await _enrich_top10_with_explanations(cache, budget=budget)
 
+    cache["kp_api_stats"] = budget.snapshot()
+    cache["kp_run"] = {"http": budget.calls, "deferred": kp_deferred, "stale_attempts": stale_attempts}
+    logger.info("movie_discovery: KP run=%s daily=%s", cache["kp_run"], cache["kp_api_stats"])
     _save_movie_discovery_cache(cache)
     debug_report = {
         "updated_at": now_text,
@@ -3926,16 +4029,22 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
             "limit": MOVIE_DISCOVERY_LIMIT,
             "rutracker_tm": MOVIE_DISCOVERY_RUTRACKER_TM,
             "rutracker_tm_label": _movie_rutracker_tm_label(MOVIE_DISCOVERY_RUTRACKER_TM),
+            "jackett_per_indexer": _MOVIE_JACKETT_PER_INDEXER,
             "jackett_require_date": MOVIE_DISCOVERY_JACKETT_REQUIRE_DATE,
             "jackett_max_age_days": MOVIE_DISCOVERY_JACKETT_MAX_AGE_DAYS,
         },
         "queries": queries,
         "counts": {
             **dict(source_counts),
+            "jackett_limited": sum(row["limited"] for row in tracker_stats.values()),
             "accepted_before_dedup": len(releases),
             "accepted_after_dedup": len(by_fingerprint),
             "cards": len(cache.get("cards", [])),
         },
+        "tracker_stats": tracker_stats,
+        "failed_by_query": {q: sorted(ids) for q, ids in failed_by_query.items()},
+        "kp_run": cache["kp_run"],
+        "kp_api_stats": cache["kp_api_stats"],
         "degraded_cache_rejected": degraded_cache_rejected,
         "last_degraded_refresh": cache.get("last_degraded_refresh"),
         "decision_counts": dict(sorted(reason_counts.items())),
@@ -3962,27 +4071,33 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
 
 
 async def _recompute_movie_discovery_from_cache() -> None:
-    """Rebuild movie cards from stored releases using current tracker settings (no network calls)."""
+    """Serialize tracker toggles with refreshes so a slow rebuild cannot revert a new cache."""
+    global _movie_discovery_refresh_lock
+    if _movie_discovery_refresh_lock is None:
+        _movie_discovery_refresh_lock = asyncio.Lock()
+    async with _movie_discovery_refresh_lock:
+        await _recompute_movie_discovery_locked()
+
+
+async def _recompute_movie_discovery_locked() -> None:
     cache = _load_movie_discovery_cache()
     all_releases = cache.get("all_releases")
     if not isinstance(all_releases, list):
         return
+    now = datetime.now(DISPLAY_TIMEZONE)
     all_releases = [
         release for release in all_releases
         if isinstance(release, dict)
+        and (not release.get("restored") or _movie_valid_origins(release, now))
         and not is_screen_release(str(release.get("title") or ""))
     ]
 
     settings = _load_movie_discovery_settings()
     enabled_ids_raw = settings.get("jackett_trackers_enabled")
-    if enabled_ids_raw is not None:
-        enabled_ids: set[str] | None = set(enabled_ids_raw)
-        build_releases = [r for r in all_releases if r.get("source") != "jackett" or r.get("tracker") in enabled_ids]
-    else:
-        build_releases = all_releases
-
-    now = datetime.now(DISPLAY_TIMEZONE)
-    now_text = cache.get("updated_at") or now.strftime("%Y-%m-%d %H:%M")
+    enabled_ids = set(enabled_ids_raw) if enabled_ids_raw is not None else None
+    build_releases = _movie_rating_releases(all_releases, enabled_ids)
+    budget = _discovery_kp_budget(cache)
+    now_text = now.strftime("%Y-%m-%d %H:%M")
     raw_seen = cache.get("seen_fingerprints", {})
     known = dict(raw_seen) if isinstance(raw_seen, dict) else {}
     prev_kp_cache = cache.get("kp_cache") if isinstance(cache.get("kp_cache"), dict) else {}
@@ -3994,15 +4109,21 @@ async def _recompute_movie_discovery_from_cache() -> None:
         known_fingerprints=known,
         limit=MOVIE_DISCOVERY_LIMIT,
         min_kp_rating=MOVIE_DISCOVERY_MIN_KP_RATING,
-        kinopoisk_client=kinopoisk_client,
+        kinopoisk_client=_discovery_kp_client(budget),
         kp_cache=prev_kp_cache,
+        kp_match_validator=_gpt_validate_kp_match,
         max_stale_refresh=0,
     )
     _enrich_cards_with_plex(new_cache.get("cards") or [])
     new_cache["all_releases"] = all_releases
-    new_cache["kp_api_stats"] = cache.get("kp_api_stats")
+    new_cache["updated_at"] = cache.get("updated_at") or now_text
+    new_cache["kp_api_stats"] = budget.snapshot()
+    if (cache.get("last_degraded_refresh") or {}).get("rejected"):
+        new_cache["tracker_stats"] = cache.get("tracker_stats", {})
+    else:
+        new_cache["tracker_stats"] = _movie_tracker_stats(cache.get("tracker_stats") or {}, all_releases, enabled_ids)
     # Local tracker preferences do not constitute a new network refresh.
-    for key in ("prev_top10_kp_ids", "last_failed_specs", "last_failed_indexer_ids",
+    for key in ("tracker_stats_at", "kp_run", "prev_top10_kp_ids", "last_failed_specs", "last_failed_indexer_ids",
                 "last_failed_indexer_ids_disabled", "last_degraded_refresh"):
         if key in cache:
             new_cache[key] = cache[key]
@@ -26407,17 +26528,12 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         found_entries = sum(1 for e in kp_cache_dict.values() if isinstance(e, dict) and e.get("kp_id"))
         miss_entries = total_entries - found_entries
 
-        # Budget estimate: each search_movie() call ≈ 1.5 HTTP requests on average
-        today_str = datetime.now(DISPLAY_TIMEZONE).strftime("%Y-%m-%d")
-        stats = cache.get("kp_api_stats")
-        if isinstance(stats, dict) and stats.get("date") == today_str:
-            searches_today = int(stats.get("searches") or 0)
-        else:
-            searches_today = 0
-        http_used_est = round(searches_today * 1.5)
-        remaining = max(0, _KP_DAILY_LIMIT - http_used_est)
-        needed_http_est = round(total_entries * 1.5)
-        can_full = total_entries > 0 and remaining >= needed_http_est
+        stats = _discovery_kp_budget(cache).snapshot()
+        remaining = stats["remaining"]
+        # At most two keywords per active cached title plus ten synopses.
+        # New titles are unknown until the next search.
+        needed_http_max = 2 * total_entries + (10 if GPT_ENABLED else 0)
+        can_full = total_entries > 0 and remaining >= needed_http_max
 
         runs_needed = (total_entries + _KP_MAX_STALE_REFRESH - 1) // _KP_MAX_STALE_REFRESH if total_entries > 0 else 1
 
@@ -26428,16 +26544,16 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"({found_entries} найдено · {miss_entries} не найдено)",
             "",
             "📊 <b>Бюджет API сегодня</b>",
-            f"• Использовано: ~{http_used_est} из {_KP_DAILY_LIMIT} HTTP-вызовов",
-            f"• Осталось: ~{remaining}",
-            f"• Потребуется для полного обновления: ~{needed_http_est}",
+            _format_kp_api_stats_line(cache),
+            f"• На записи кэша и описания может уйти до {needed_http_max} запросов.",
+            "Обновляются фильмы из текущей выдачи. Новые названия тоже расходуют лимит.",
             "",
         ]
         if can_full:
-            text_lines.append("✅ Бюджета достаточно для обновления за один прогон.")
+            text_lines.append("✅ Доступно обновление за один прогон в пределах дневного лимита.")
         else:
             text_lines.append(
-                f"⚠️ Бюджета не хватит для одного прогона. "
+                f"⚠️ Полное обновление может превысить лимит. "
                 f"Постепенное обновление: по {_KP_MAX_STALE_REFRESH} записей в прогоне, "
                 f"~{runs_needed} {_plural(runs_needed, 'прогон', 'прогона', 'прогонов')}."
             )
@@ -26453,20 +26569,14 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if action == "confirm_force_kp_refresh_full":
         cache = _load_movie_discovery_cache()
         kp_cache_dict = cache.get("kp_cache") if isinstance(cache.get("kp_cache"), dict) else {}
-        stale_ts = "2000-01-01T00:00:00+00:00"
-        for entry in kp_cache_dict.values():
-            if isinstance(entry, dict):
-                entry["cached_at"] = stale_ts
-        cache["kp_cache"] = kp_cache_dict
-        _save_movie_discovery_cache(cache)
         busy_mode = _movie_discovery_refresh_busy_mode()
         wait_note = f"\n\n{_movie_discovery_admin_refresh_wait_note('full')}" if busy_mode else ""
-        asyncio.create_task(_refresh_movie_discovery_cache(max_stale_kp_refresh=None, force_refresh=True))
+        asyncio.create_task(_refresh_movie_discovery_cache(max_stale_kp_refresh=None, invalidate_kp=True))
         await _safe_edit_callback(
             query,
             "🔄 <b>Запускаю полное обновление KP кэша</b>\n\n"
             f"Все <b>{len(kp_cache_dict)}</b> {_plural(len(kp_cache_dict), 'запись', 'записи', 'записей')} "
-            f"помечены устаревшими.\n"
+            f"будут помечены устаревшими.\n"
             "Обновление идёт в фоне — займёт несколько минут."
             + wait_note,
             parse_mode="HTML",
@@ -26477,21 +26587,15 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if action == "confirm_force_kp_refresh_gradual":
         cache = _load_movie_discovery_cache()
         kp_cache_dict = cache.get("kp_cache") if isinstance(cache.get("kp_cache"), dict) else {}
-        stale_ts = "2000-01-01T00:00:00+00:00"
-        for entry in kp_cache_dict.values():
-            if isinstance(entry, dict):
-                entry["cached_at"] = stale_ts
-        cache["kp_cache"] = kp_cache_dict
-        _save_movie_discovery_cache(cache)
         busy_mode = _movie_discovery_refresh_busy_mode()
         wait_note = f"\n\n{_movie_discovery_admin_refresh_wait_note('gradual')}" if busy_mode else ""
-        asyncio.create_task(_refresh_movie_discovery_cache(force_refresh=True))
+        asyncio.create_task(_refresh_movie_discovery_cache(invalidate_kp=True))
         runs_needed = (len(kp_cache_dict) + _KP_MAX_STALE_REFRESH - 1) // _KP_MAX_STALE_REFRESH if kp_cache_dict else 1
         await _safe_edit_callback(
             query,
             "🔄 <b>Запускаю постепенное обновление KP кэша</b>\n\n"
             f"Все <b>{len(kp_cache_dict)}</b> {_plural(len(kp_cache_dict), 'запись', 'записи', 'записей')} "
-            f"помечены устаревшими.\n"
+            f"будут помечены устаревшими.\n"
             f"Обновляется по {_KP_MAX_STALE_REFRESH} за прогон — "
             f"~{runs_needed} {_plural(runs_needed, 'прогон', 'прогона', 'прогонов')} автообновления."
             + wait_note,
@@ -28956,7 +29060,7 @@ def _is_rutracker_only_indexer_set(
     return not non_rt
 
 
-async def _enrich_top10_with_explanations(cache: dict) -> None:
+async def _enrich_top10_with_explanations(cache: dict, *, budget: DiscoveryKPBudget | None = None) -> None:
     """Generate 1-line GPT explanations for the top-10 cards in /new.
 
     Runs at the end of _refresh_movie_discovery_cache (only if GPT_ENABLED).
@@ -28981,6 +29085,7 @@ async def _enrich_top10_with_explanations(cache: dict) -> None:
     kp_cache = cache.get("kp_cache") if isinstance(cache.get("kp_cache"), dict) else {}
     cache["kp_cache"] = kp_cache  # ensure dict back-reference
 
+    client = _discovery_kp_client(budget or _discovery_kp_budget(cache))
     generated = 0
     skipped_cached = 0
     for card in top10:
@@ -28988,28 +29093,32 @@ async def _enrich_top10_with_explanations(cache: dict) -> None:
         if not kp_id:
             continue  # no KP match → nothing to look up / generate against
 
-        # Find the kp_cache entry for this card. kp_cache is keyed by
-        # _kp_cache_key(title, year), not by kp_id — iterate to find a
-        # match. Small N (top-10) → fine.
-        cache_entry = None
-        for entry in kp_cache.values():
-            if isinstance(entry, dict) and entry.get("kp_id") == kp_id:
-                cache_entry = entry
-                break
+        # Different title/year aliases can point to one KP film. Prefer an
+        # enriched alias so the dictionary order cannot trigger a duplicate call.
+        cache_entry = max(
+            (entry for entry in kp_cache.values()
+             if isinstance(entry, dict) and str(entry.get("kp_id")) == str(kp_id)),
+            key=lambda entry: (bool(entry.get("explanation")), entry.get("synopsis") is not None),
+            default=None,
+        )
         if cache_entry is None:
             continue
 
-        # Step 1: synopsis (KP call, cached forever).
+        if cache_entry.get("explanation"):
+            card["explanation"] = cache_entry["explanation"]
+            continue
         synopsis = cache_entry.get("synopsis")
-        if synopsis is None and kinopoisk_client is not None:
+        if synopsis is None and client is not None:
             try:
-                synopsis = await asyncio.to_thread(
-                    kinopoisk_client.get_film_synopsis, kp_id,
-                )
+                synopsis = await asyncio.to_thread(client.get_film_synopsis, kp_id)
+            except DiscoveryKPUnavailable:
+                # Leave the entry retryable, including at the daily boundary.
+                skipped_cached += 1
+                continue
             except Exception:
                 logger.warning("KP synopsis fetch failed for kp_id=%s", kp_id, exc_info=True)
-                synopsis = ""  # cache as empty string to avoid re-trying every refresh
-            cache_entry["synopsis"] = synopsis
+            else:
+                cache_entry["synopsis"] = synopsis or ""
 
         # Step 2: GPT explanation (cached forever).
         explanation = cache_entry.get("explanation")

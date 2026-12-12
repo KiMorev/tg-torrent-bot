@@ -1,6 +1,9 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+from kinopoisk import DiscoveryKPUnavailable
 
 from movie_discovery import (
     _KP_CACHE_TTL_FOUND_DAYS,
@@ -605,6 +608,63 @@ class BuildCardsKpCacheTests(unittest.TestCase):
             "published_at": "",
             "score": 500,
         }
+
+    def test_stale_entries_survive_pruning_and_only_fifteen_are_requested(self):
+        now = datetime(2026, 12, 12, tzinfo=timezone.utc)
+        rows = [dict(self._make_release(), movie_title=f"Фильм {chr(1040+i)}") for i in range(18)]
+        raw = {f"{r['movie_title'].lower()}|2026": {
+            "kp_id": i+1, "rating": 7, "countries": [], "cached_at": "2000-01-01",
+        } for i, r in enumerate(rows)}
+        cache = prune_kp_cache(raw, now=now, retain_stale=True)
+        self.assertEqual(len(cache), 18)
+        kp = MagicMock()
+        kp.search_movie.side_effect = DiscoveryKPUnavailable()
+        result = build_cards(rows, now_text=now.isoformat(), known_fingerprints=set(),
+                             limit=30, min_kp_rating=6, kinopoisk_client=kp, kp_cache=cache)
+        self.assertEqual(kp.search_movie.call_count, 15)
+        self.assertEqual(result["kp_deferred"], 15)
+        self.assertEqual(len(result["cards"]), 18)
+        self.assertEqual(result["kp_cache"], raw)
+
+    def test_unique_candidates_get_checked_before_final_card_limit(self):
+        releases = [dict(self._make_release(), movie_title=f"Фильм {chr(1040+i)}") for i in range(12)]
+        kp = MagicMock()
+        kp.search_movie.side_effect = [
+            SimpleNamespace(kp_id=i+1, title=r["movie_title"], url="", year=2026, rating=8.0, genres=[], votes=None)
+            for i, r in enumerate(releases)
+        ]
+        validator = MagicMock(return_value=True)
+        result = build_cards(releases + releases, now_text="2026-12-12 15:00",
+                             known_fingerprints=set(), limit=10, min_kp_rating=6,
+                             kinopoisk_client=kp, kp_match_validator=validator)
+        self.assertEqual(len(result["cards"]), 10)
+        self.assertEqual(kp.search_movie.call_count, 12)
+        self.assertEqual(validator.call_count, 12)
+
+    def test_deferred_match_never_becomes_a_cached_miss(self):
+        kp = MagicMock()
+        kp.search_movie.side_effect = DiscoveryKPUnavailable()
+        result = build_cards([self._make_release()], now_text="2026-12-12 15:00",
+                             known_fingerprints=set(), limit=30, min_kp_rating=6, kinopoisk_client=kp)
+        self.assertEqual(result["kp_cache"], {})
+        self.assertEqual(result["kp_deferred"], 1)
+
+    def test_refresh_reuses_explanations_only_for_same_kp_id(self):
+        for new_id in (1, 2):
+            entry = {"kp_id": 1, "cached_at": "2000-01-01", "countries": [],
+                     "synopsis": "Plot", "explanation": "Text"}
+            kp = MagicMock()
+            validate = MagicMock(return_value=True)
+            kp.search_movie.return_value = SimpleNamespace(
+                kp_id=new_id, title="Тест", url="", year=2026, rating=8.0, genres=[], votes=None,
+            )
+            result = build_cards([self._make_release()], now_text="2026-12-12 15:00",
+                                 known_fingerprints=set(), limit=30, min_kp_rating=6,
+                                 kinopoisk_client=kp, kp_cache={"тест|2026": entry}, kp_match_validator=validate)
+            validate.assert_called_once()
+            updated = result["kp_cache"]["тест|2026"]
+            self.assertEqual(updated["synopsis"], "Plot" if new_id == 1 else None)
+            self.assertEqual(updated["explanation"], "Text" if new_id == 1 else None)
 
     def test_cache_hit_skips_api_call(self) -> None:
         """A fresh kp_cache entry must prevent any call to search_movie."""
