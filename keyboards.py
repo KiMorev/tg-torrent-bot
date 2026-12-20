@@ -885,11 +885,19 @@ def _search_error_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
+def _movie_switch_keyboard(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Отменить и открыть фильм", callback_data=f"new:switch:{token}", style="primary")],
+        [InlineKeyboardButton("⬅️ Вернуться", callback_data=f"new:resume:{token}")],
+    ])
+
+
 def _download_error_keyboard(
     *,
     index: int,
     can_queue: bool = False,
     can_retry: bool = True,
+    movie_view: str | None = None,
 ) -> InlineKeyboardMarkup:
     """Shown on a torrent download failure.
 
@@ -906,13 +914,13 @@ def _download_error_keyboard(
     if can_retry:
         rows.append([InlineKeyboardButton(
             "🔄 Повторить сейчас",
-            callback_data=f"{SEARCH_CALLBACK_PREFIX}:retry_dl:{index}",
+            callback_data=f"new:retry:{movie_view}:{index}" if movie_view else f"{SEARCH_CALLBACK_PREFIX}:retry_dl:{index}",
             style="primary",
         )])
     if can_queue:
         rows.append([InlineKeyboardButton(
             "⏳ Поставить в очередь",
-            callback_data=f"{SEARCH_CALLBACK_PREFIX}:queue_dl:{index}",
+            callback_data=f"new:queue:{movie_view}:{index}" if movie_view else f"{SEARCH_CALLBACK_PREFIX}:queue_dl:{index}",
             style="success",
         )])
     rows.append([InlineKeyboardButton(BUTTON_CLOSE, callback_data=_task_callback("close", ""))])
@@ -1019,18 +1027,31 @@ def _search_results_keyboard(
     show_back_to_discovery: bool = False,
     show_back_to_cluster_picker: bool = False,
     series_master: bool = False,
+    movie_view: str | None = None,
 ) -> InlineKeyboardMarkup:
     total = len(results)
     total_pages = max(1, (total + SEARCH_PAGE_SIZE - 1) // SEARCH_PAGE_SIZE)
     page = max(0, min(page, total_pages - 1))
     start = page * SEARCH_PAGE_SIZE
     visible = results[start : start + SEARCH_PAGE_SIZE]
+    page_prefix = f"new:page:{movie_view}" if movie_view else f"{SEARCH_CALLBACK_PREFIX}:res_page"
 
     rows = []
 
     # Partial series need one extra choice before downloading: just this
     # torrent, this torrent + updates, or wait for the full season.
-    if series_master:
+    if movie_view:
+        # Bind a release number to this exact rendering, even if a later
+        # film is opened in the same Telegram message.
+        dl_row = [
+            InlineKeyboardButton(
+                f"⬇️ {start + i + 1}",
+                callback_data=f"new:pick:{movie_view}:{start + i}",
+                style="success",
+            )
+            for i, _ in enumerate(visible)
+        ]
+    elif series_master:
         dl_row = [
             InlineKeyboardButton(
                 f"🎯 {start + i + 1}",
@@ -1055,7 +1076,7 @@ def _search_results_keyboard(
     rows.append(dl_row)
 
     # Notification-only choices for partial results.
-    sub_row = [] if series_master else [
+    sub_row = [] if series_master or movie_view else [
         InlineKeyboardButton(
             f"🔔 {start + i + 1}",
             callback_data=f"{SEARCH_CALLBACK_PREFIX}:sub_pick:{start + i}",
@@ -1069,17 +1090,17 @@ def _search_results_keyboard(
         nav_row = []
         if page > 0:
             nav_row.append(
-                InlineKeyboardButton("◀", callback_data=f"{SEARCH_CALLBACK_PREFIX}:res_page:{page - 1}")
+                InlineKeyboardButton("◀", callback_data=f"{page_prefix}:{page - 1}")
             )
         nav_row.append(
             InlineKeyboardButton(
                 f"{page + 1}/{total_pages}",
-                callback_data=f"{SEARCH_CALLBACK_PREFIX}:res_page:{page}",
+                callback_data=f"{page_prefix}:{page}",
             )
         )
         if page < total_pages - 1:
             nav_row.append(
-                InlineKeyboardButton("▶", callback_data=f"{SEARCH_CALLBACK_PREFIX}:res_page:{page + 1}")
+                InlineKeyboardButton("▶", callback_data=f"{page_prefix}:{page + 1}")
             )
         rows.append(nav_row)
 

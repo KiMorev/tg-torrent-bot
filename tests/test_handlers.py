@@ -21,6 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from telegram import Update
 from telegram.ext import CallbackQueryHandler, ConversationHandler
 
 # Provide the minimum env vars that bot.py needs at import time.
@@ -2280,7 +2281,7 @@ class MovieDiscoveryHandlerTests(unittest.TestCase):
         ):
             result = asyncio.run(bot.movie_new_show_releases(update, context))
 
-        self.assertEqual(result, bot.SEARCH_RESULTS)
+        self.assertEqual(result, bot.SEARCH_MOVIE_RESULTS)
         self.assertEqual(context.user_data["srch_results"][0]["title"], "Target release")
 
     def test_movie_new_show_stale_token_asks_to_refresh(self):
@@ -2387,7 +2388,7 @@ class MovieDiscoveryHandlerTests(unittest.TestCase):
             patch.object(bot, "_mark_user_shown_in_new") as shown,
             patch.object(bot, "_build_results_text", return_value="results"),
         ):
-            self.assertEqual(asyncio.run(bot.movie_new_show_releases(update, context)), bot.SEARCH_RESULTS)
+            self.assertEqual(asyncio.run(bot.movie_new_show_releases(update, context)), bot.SEARCH_MOVIE_RESULTS)
             self.assertIn(target["title"], context.user_data["srch_results"][0]["title"])
             asyncio.run(bot.movie_new_back(update, context))
         self.assertEqual(len(shown.call_args.args[1]), 10)
@@ -2903,6 +2904,223 @@ class MovieDiscoveryHandlerTests(unittest.TestCase):
 
         first_kwargs = update.callback_query.edit_message_text.call_args_list[0].kwargs
         self.assertIs(first_kwargs["reply_markup"], keyboard)
+
+
+class MovieButtonRoutingTests(unittest.IsolatedAsyncioTestCase):
+    """Send real Telegram updates through main() with all network boundaries mocked."""
+
+    async def asyncSetUp(self):
+        with patch.object(bot, "_run_polling") as poll:
+            bot.main()
+        self.app = poll.call_args.args[0]
+        self.conv = next(
+            h for h in self.app.handlers[0] if isinstance(h, ConversationHandler)
+            and any(entry.callback is bot.movie_new_show_releases for entry in h.entry_points)
+        )
+        self.key = (100, 100)
+        self.data = self.app.user_data[100]
+        self.cache = MovieDiscoveryHandlerTests._churn_cache()
+        first = self.cache["cards"][0]
+        first["releases"] = [
+            dict(first["releases"][0], title=f"Film 5505674 WEB-DL 1080p v{i}",
+                 topic_id=str(i + 1), url=f"https://example.org/{i}")
+            for i in range(bot.SEARCH_PAGE_SIZE + 1)
+        ]
+        self.enterContext(patch.object(bot, "_is_allowed", return_value=True))
+        self.enterContext(patch.object(bot, "_load_movie_discovery_cache", return_value=self.cache))
+        self.enterContext(patch.object(bot, "_load_movie_discovery_settings", return_value={}))
+        self.enterContext(patch.object(bot, "_mark_user_shown_in_new"))
+        self.enterContext(patch.object(bot, "_search_defaults_for_chat", return_value={}))
+        self.enterContext(patch.object(bot, "_send_auto_delete", new_callable=AsyncMock))
+        self.download = self.enterContext(patch.object(bot, "_download_and_add", return_value=ConversationHandler.END))
+        self.enterContext(patch.object(bot, "_pending_downloads_enabled", return_value=True))
+        self.queue = self.enterContext(patch.object(
+            bot, "_queue_pending_download_from_result", return_value=("1", {"title": "Second"}),
+        ))
+        self.answer = self.enterContext(patch.object(type(self.app.bot), "answer_callback_query"))
+        self.edit = self.enterContext(patch.object(type(self.app.bot), "edit_message_text"))
+        self.delete = self.enterContext(patch.object(type(self.app.bot), "delete_message"))
+        self.app.remove_error_handler(bot.error_handler)
+        self.errors = AsyncMock()
+        self.app.add_error_handler(self.errors)
+        with patch.object(type(self.app.bot), "initialize"):
+            await self.app.initialize()
+        self.addAsyncCleanup(self.app.shutdown)
+        keyboard = bot._movie_discovery_keyboard(self.cache["cards"][:10])
+        self.first, self.second = [row[0].callback_data for row in keyboard.inline_keyboard[:2]]
+
+    def update(self, data, message=42, markup=None):
+        return Update.de_json({
+            "update_id": 1,
+            "callback_query": {
+                "id": "123", "chat_instance": "abc", "data": data,
+                "from": {"id": 100, "first_name": "User", "is_bot": False},
+                "message": {"chat": {"id": 100, "type": "private"}, "message_id": message,
+                            "date": 1700000000, "text": "Movies", "reply_markup": markup},
+            },
+        }, self.app.bot)
+
+    async def press(self, data, message=42, markup=None):
+        self.answer.reset_mock()
+        await self.app.process_update(self.update(data, message, markup))
+        if self.errors.await_count:
+            raise self.errors.await_args.args[1].error
+        self.answer.assert_awaited_once()
+
+    def buttons(self):
+        keyboard = self.edit.await_args.kwargs["reply_markup"]
+        return {b.text: b.callback_data for row in keyboard.inline_keyboard for b in row}
+
+    async def test_show_and_back_in_every_ordinary_search_state(self):
+        for state in (None, bot.SEARCH_OPTIONS, bot.SEARCH_ADVANCED, bot.SEARCH_RESULTS,
+                      bot.SEARCH_SEASON_SELECT, bot.SEARCH_JACKETT_SELECT, bot.SEARCH_MOVIE_RESULTS):
+            with self.subTest(state=state):
+                if state is not None:
+                    self.conv._conversations[self.key] = state
+                await self.press(self.first)
+                self.assertEqual(self.conv._conversations[self.key], bot.SEARCH_MOVIE_RESULTS)
+                self.assertIn("Film 5505674", self.data["srch_search_query"])
+                await self.press(self.buttons()["🎬 ← Новинки"])
+                self.assertNotIn(self.key, self.conv._conversations)
+                self.assertIn(self.first, self.buttons().values())
+        self.download.assert_not_awaited()
+
+    async def test_pages_old_messages_reused_message_and_valid_pick(self):
+        await self.press(self.first)
+        previous = self.buttons()
+        await self.press(previous["▶"])
+        self.assertEqual(self.data["srch_results_page"], 1)
+        self.assertEqual(self.buttons()["🎬 ← Новинки"], "new:back")
+        self.assertTrue(self.buttons()["⬇️ 6"].endswith(":5"))
+        await self.press(self.second, 43)
+        current = self.buttons()["⬇️ 1"]
+        for data, message in ((previous["⬇️ 1"], 42), (previous["▶"], 43), (current, 42),
+                              ("srch:dl:0", 42), ("srch:cancel", 42)):
+            await self.press(data, message)
+            self.assertTrue(self.answer.await_args.kwargs["show_alert"])
+        await self.press("new:back", 42)
+        self.assertEqual(self.conv._conversations[self.key], bot.SEARCH_MOVIE_RESULTS)
+        await self.press(self.first, 43)
+        await self.press(current, 43)
+        self.download.assert_not_awaited()
+        await self.press(self.buttons()["⬇️ 1"], 43)
+        self.assertEqual(self.download.await_args.args[2], 0)
+        self.assertIn("Film 5505674", self.download.await_args.args[1].user_data["srch_results"][0]["title"])
+
+    async def test_expired_selection_and_old_back_do_not_end_another_search(self):
+        await self.press(self.first)
+        old = self.buttons()["⬇️ 1"]
+        self.conv._conversations.clear()
+        self.data.clear()
+        await self.press(old)
+        self.assertTrue(self.answer.await_args.kwargs["show_alert"])
+        await self.press("new:back")
+        self.assertIn(self.first, self.buttons().values())
+        self.conv._conversations[self.key] = bot.SEARCH_RESULTS
+        self.data["srch_results"] = [{"title": "Another search"}]
+        await self.press(old)
+        legacy = bot._search_results_keyboard(self.data["srch_results"], show_back_to_discovery=True)
+        await self.press("srch:dl:0", markup=legacy.to_dict())
+        await self.press("srch:cancel", markup=legacy.to_dict())
+        await self.press("new:show:0:deadbeefdead")
+        await self.press("new:back")
+        self.assertEqual(self.conv._conversations[self.key], bot.SEARCH_RESULTS)
+        self.assertEqual(self.data["srch_results"], [{"title": "Another search"}])
+        self.download.assert_not_awaited()
+
+    async def test_retry_and_queue_are_tied_to_the_original_movie(self):
+        await self.press(self.first)
+        keyboard = bot._download_error_keyboard(index=0, can_queue=True, movie_view=self.data["srch_movie_view"])
+        retry, queue = [row[0].callback_data for row in keyboard.inline_keyboard[:2]]
+        self.download.return_value = bot.SEARCH_MOVIE_RESULTS
+        await self.press(retry)
+        self.download.assert_awaited_once()
+        await self.press(self.second)
+        await self.press(retry)
+        await self.press(queue)
+        self.download.assert_awaited_once()
+        self.queue.assert_not_called()
+        keyboard = bot._download_error_keyboard(index=0, can_queue=True, movie_view=self.data["srch_movie_view"])
+        await self.press(keyboard.inline_keyboard[1][0].callback_data)
+        self.queue.assert_called_once()
+
+    async def test_return_closes_only_the_new_message_and_confirm_still_works(self):
+        self.conv._conversations[self.key] = bot.SEARCH_PLEX_CONFIRM
+        pending = {"type": "search", "index": 2, "message_key": (100, 10)}
+        self.data["plex_pending"] = pending.copy()
+        await self.press(self.first)
+        await self.press(self.buttons()["⬅️ Вернуться"])
+        self.assertEqual(self.delete.await_args.kwargs["message_id"], 42)
+        self.assertEqual(self.data["plex_pending"], pending)
+        self.assertEqual(self.conv._conversations[self.key], bot.SEARCH_PLEX_CONFIRM)
+        await self.press("plex:confirm", 10)
+        self.assertEqual(self.download.await_args.args[2], 2)
+
+    async def test_switch_only_cancels_after_success_and_rejects_stale_decisions(self):
+        self.conv._conversations[self.key] = bot.SEARCH_PLEX_CONFIRM
+        pending = {"type": "search", "index": 2, "message_key": (100, 10)}
+        self.data.update(plex_pending=pending, srch_results=[{"title": "Original"}])
+        await self.press(self.first)
+        switch = self.buttons()["Отменить и открыть фильм"]
+        await self.press(switch, 41)
+        self.assertTrue(self.answer.await_args.kwargs["show_alert"])
+        with patch.object(bot, "_safe_edit_callback", return_value=False):
+            await self.press(switch)
+        self.assertEqual(self.data["srch_results"], [{"title": "Original"}])
+        self.assertIs(self.data["plex_pending"], pending)
+        self.delete.assert_not_awaited()
+        await self.press(switch)
+        self.assertNotIn("plex_pending", self.data)
+        self.assertEqual(self.delete.await_args.kwargs["message_id"], 10)
+        self.assertEqual(self.conv._conversations[self.key], bot.SEARCH_MOVIE_RESULTS)
+        self.assertIn("Film 5505674", self.data["srch_search_query"])
+        self.conv._conversations[self.key] = bot.SEARCH_PLEX_CONFIRM
+        other = {"type": "search", "index": 0, "message_key": (100, 43)}
+        self.data["plex_pending"] = other
+        for data, message in ((switch, 42), ("plex:confirm", 10), ("plex:cancel", 10), ("plex:upgrade", 10)):
+            await self.press(data, message)
+            self.assertTrue(self.answer.await_args.kwargs["show_alert"])
+            self.assertIs(self.data["plex_pending"], other)
+        self.download.assert_not_awaited()
+
+    async def test_disappeared_film_does_not_cancel_pending_download(self):
+        self.conv._conversations[self.key] = bot.SEARCH_PLEX_CONFIRM
+        self.data["plex_pending"] = {"type": "search", "index": 2, "message_key": (100, 10)}
+        await self.press(self.first)
+        self.cache["cards"].pop(0)
+        await self.press(self.buttons()["Отменить и открыть фильм"])
+        self.assertEqual(self.conv._conversations[self.key], bot.SEARCH_PLEX_CONFIRM)
+        self.assertEqual(self.data["plex_pending"]["index"], 2)
+        self.delete.assert_not_awaited()
+        self.download.assert_not_awaited()
+
+    async def test_standalone_confirmation_keeps_temporary_file_until_explicit_switch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            upload = Path(directory) / "upload.torrent"
+            upload.write_bytes(b"pending")
+            self.data["plex_pending"] = {"type": "torrent", "temp_path": str(upload), "message_key": (100, 10)}
+            await self.press(self.first)
+            await self.press(self.buttons()["⬅️ Вернуться"])
+            self.assertTrue(upload.exists())
+            self.assertNotIn(self.key, self.conv._conversations)
+            await self.press(self.second, 43)
+            await self.press(self.buttons()["Отменить и открыть фильм"], 43)
+            self.assertFalse(upload.exists())
+            self.assertEqual(self.conv._conversations[self.key], bot.SEARCH_MOVIE_RESULTS)
+            await self.press(self.buttons()["❌ Отмена"], 43)
+            self.assertNotIn(self.key, self.conv._conversations)
+            self.assertNotIn("srch_movie_message", self.data)
+            self.download.assert_not_awaited()
+
+    async def test_busy_operation_has_feedback_and_does_not_replace_selection(self):
+        self.conv._conversations[self.key] = bot.SEARCH_RESULTS
+        self.data["srch_series_bulk_action_running"] = "building"
+        await self.press(self.first)
+        self.assertTrue(self.answer.await_args.kwargs["show_alert"])
+        self.edit.assert_not_awaited()
+        self.assertEqual(self.conv._conversations[self.key], bot.SEARCH_RESULTS)
+        for data in (self.first, "new:back"):
+            self.assertTrue(any(h.check_update(self.update(data)) for h in self.conv.states[ConversationHandler.WAITING]))
 
 
 class MovieDiscoveryRefreshSingleFlightTests(unittest.IsolatedAsyncioTestCase):

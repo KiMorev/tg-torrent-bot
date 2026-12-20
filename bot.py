@@ -20,7 +20,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, LinkPreviewOptions, Update
-from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TimedOut
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -106,6 +106,7 @@ from keyboards import (
     _search_advanced_keyboard,
     _search_after_add_keyboard,
     _download_error_keyboard,
+    _movie_switch_keyboard,
     _cluster_picker_keyboard,
     _no_results_keyboard,
     _search_error_keyboard,
@@ -451,6 +452,10 @@ _movie_discovery_refresh_last_finished_at: float = 0.0
 KP_URL_FILTER = filters.Regex(KP_URL_RE)
 SEARCH_OPTIONS, SEARCH_ADVANCED, SEARCH_RESULTS, SEARCH_SEASON_SELECT, SEARCH_JACKETT_SELECT = range(5)
 SEARCH_PLEX_CONFIRM = 5  # Waiting for user to confirm/cancel Plex duplicate warning
+SEARCH_MOVIE_RESULTS = 6  # /new uses message-bound buttons, not regular search indices
+_MOVIE_SHOW_PATTERN = r"^new:(?:show:\d+(?::[0-9a-f]{12})?|(?:resume|switch):[0-9a-f]{12})$"
+_MOVIE_RESULT_PATTERN = r"^new:(?:pick|page|retry|queue):[0-9a-f]{12}:\d+$"
+_MOVIE_NAV_PATTERN = r"^new:(?:show:|resume:|switch:|back$|pick:|page:|retry:|queue:)"
 ADMIN_BROADCAST_TEXT = 20
 SETTINGS_CALLBACK_PREFIX = "settings"
 BOT_COMMANDS = [
@@ -14814,9 +14819,19 @@ async def _execute_search(query, context: ContextTypes.DEFAULT_TYPE, search_quer
     return await _run_search(query.edit_message_text, context, search_query)
 
 
-async def search_results_page(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+def _has_movie_back_button(query) -> bool:
+    """Identify a /new keyboard, including messages sent before tagged buttons."""
+    markup = _current_callback_reply_markup(query)
+    return isinstance(markup, InlineKeyboardMarkup) and any(
+        button.callback_data == "new:back" for row in markup.inline_keyboard for button in row
+    )
+
+
+async def search_results_page(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int | None:
     """Navigate to a different page of search results."""
     query = update.callback_query
+    if _has_movie_back_button(query):
+        return await _movie_stale_action(update, context)
     await query.answer()
 
     try:
@@ -18858,6 +18873,7 @@ async def _download_and_add(
         if plex_check is not None:
             context.user_data["plex_pending"] = {
                 "type": "search",
+                "message_key": _telegram_edit_message_key(query.message),
                 "index": index,
                 "subscribe": subscribe,
                 "notify_policy": notify_policy,
@@ -18878,6 +18894,7 @@ async def _download_and_add(
             if series_check is not None:
                 context.user_data["plex_pending"] = {
                     "type": "search",
+                    "message_key": _telegram_edit_message_key(query.message),
                     "index": index,
                     "subscribe": subscribe,
                     "notify_policy": notify_policy,
@@ -19203,14 +19220,18 @@ async def _download_and_add(
         # Remember the error so the pending-queue handler (if user clicks
         # «⏳ Поставить в очередь») can record it on the queued entry.
         context.user_data["srch_last_dl_error"] = _format_download_error(e)
+        movie_view = _movie_view_for_message(context, query.message)
         await _safe_edit_callback(query,
             error_text,
             reply_markup=_download_error_keyboard(
                 index=index,
                 can_queue=can_queue,
                 can_retry=True,
+                movie_view=movie_view,
             ),
         )
+        if movie_view:
+            return SEARCH_MOVIE_RESULTS
         # Return SEARCH_RESULTS (not END) so the Retry/Queue callbacks
         # dispatch within the active ConversationHandler.
         return SEARCH_RESULTS
@@ -19224,9 +19245,11 @@ async def _download_and_add(
     return ConversationHandler.END
 
 
-async def search_direct_download(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+async def search_direct_download(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int | None:
     """Нажатие «⬇️ Скачать» прямо в списке результатов."""
     query = update.callback_query
+    if query.data.startswith(f"{SEARCH_CALLBACK_PREFIX}:") and _has_movie_back_button(query):
+        return await _movie_stale_action(update, context)
     await query.answer()
     try:
         index = int(query.data.split(":")[-1])
@@ -23788,9 +23811,20 @@ async def search_subscribe_back_to_results(
     return SEARCH_RESULTS
 
 
-async def plex_confirm_download(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+async def _stale_plex_message(query, context) -> bool:
+    # A cancelled confirmation may still be visible if Telegram refused deletion.
+    key = (context.user_data.get("plex_pending") or {}).get("message_key")
+    if key and key != _telegram_edit_message_key(query.message):
+        await query.answer("Это сообщение устарело. Повторите в последнем сообщении.", show_alert=True)
+        return True
+    return False
+
+
+async def plex_confirm_download(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int | None:
     """User confirmed downloading despite Plex duplicate warning."""
     query = update.callback_query
+    if await _stale_plex_message(query, context):
+        return None
     await query.answer()
 
     pending = context.user_data.pop("plex_pending", None)
@@ -23816,7 +23850,7 @@ async def plex_confirm_download(update: Update, context: ContextTypes.DEFAULT_TY
     return ConversationHandler.END
 
 
-async def plex_upgrade_download(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+async def plex_upgrade_download(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int | None:
     """User picked «🔼 Заменить версией получше» — R.2 quality upgrade.
 
     Same code path as ``plex_confirm_download`` (download proceeds despite
@@ -23827,6 +23861,8 @@ async def plex_upgrade_download(update: Update, context: ContextTypes.DEFAULT_TY
     sets the groundwork for a follow-up commit (R.2.3 in roadmap).
     """
     query = update.callback_query
+    if await _stale_plex_message(query, context):
+        return None
     await query.answer()
 
     pending = context.user_data.pop("plex_pending", None)
@@ -23871,9 +23907,11 @@ async def plex_upgrade_standalone(update: Update, context: ContextTypes.DEFAULT_
     await plex_confirm_standalone(update, context)
 
 
-async def plex_cancel_download(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+async def plex_cancel_download(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int | None:
     """User cancelled download from Plex duplicate warning dialog (inside search flow)."""
     query = update.callback_query
+    if await _stale_plex_message(query, context):
+        return None
     await query.answer()
     context.user_data.pop("plex_pending", None)
     chat_id = query.message.chat.id if query.message else None
@@ -23889,6 +23927,8 @@ async def plex_cancel_download(update: Update, context: ContextTypes.DEFAULT_TYP
 async def plex_confirm_standalone(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle plex:confirm for magnet/torrent uploads (outside ConversationHandler)."""
     query = update.callback_query
+    if await _stale_plex_message(query, context):
+        return
     pending = context.user_data.get("plex_pending")
     if isinstance(pending, dict) and pending.get("retry_message_id") and pending["retry_message_id"] != _message_id_from_message(query.message):
         await query.answer("Это сообщение устарело. Повторите в последнем сообщении.", show_alert=True)
@@ -23934,6 +23974,8 @@ async def plex_confirm_standalone(update: Update, context: ContextTypes.DEFAULT_
 async def plex_cancel_standalone(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle plex:cancel for magnet/torrent uploads (outside ConversationHandler)."""
     query = update.callback_query
+    if await _stale_plex_message(query, context):
+        return
     await query.answer()
     pending = context.user_data.pop("plex_pending", None)
 
@@ -23955,7 +23997,12 @@ async def plex_cancel_standalone(update: Update, context: ContextTypes.DEFAULT_T
         asyncio.create_task(_send_auto_delete(context.bot, chat_id, "Отменено"))
 
 
-async def search_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+async def search_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int | None:
+    query = update.callback_query
+    if query and _has_movie_back_button(query) and not _movie_view_for_message(context, query.message):
+        return await _movie_stale_action(update, context)
+    if (context.user_data.get("plex_pending") or {}).get("type") == "search":
+        context.user_data.pop("plex_pending")
     _series_bulk_mark_build_cancelled(context)
     _series_bulk_set_job_status(context, "cancelled")
     has_photo = context.user_data.pop("srch_confirm_has_photo", False)
@@ -23990,6 +24037,7 @@ async def search_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         "srch_picked_quality", "srch_series_success_text", "srch_series_success_task_id",
         "srch_plex_seasons", "srch_season_input_msg_id", "srch_season_input_chat_id",
         "srch_ui_msg_id", "srch_ui_chat_id", "srch_banner",
+        "srch_movie_message", "srch_movie_view",
         "srch_jackett_indexers", "srch_jackett_selected", "srch_source",
         "srch_picker_return_to", "srch_jackett_mode",
         "srch_series_bulk_action_running", "srch_series_bulk_base_quality",
@@ -24064,6 +24112,7 @@ async def search_timeout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         "srch_picked_quality", "srch_series_success_text", "srch_series_success_task_id",
         "srch_plex_seasons", "srch_season_input_msg_id", "srch_season_input_chat_id",
         "srch_ui_msg_id", "srch_ui_chat_id", "srch_banner",
+        "srch_movie_message", "srch_movie_view",
         "srch_jackett_indexers", "srch_jackett_selected", "srch_source",
         "srch_picker_return_to", "srch_jackett_mode",
         "srch_series_bulk_action_running", "srch_series_bulk_base_quality",
@@ -26826,7 +26875,7 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def _show_movie_discovery_list(
     cache: dict, chat_id: int | None, path: str, send: Callable[..., Awaitable[object]],
-) -> None:
+) -> bool:
     """Use one selection for message, buttons and per-user history."""
     available = _movie_discovery_available_cards(cache)
     visible = available[:10]
@@ -26848,6 +26897,7 @@ async def _show_movie_discovery_list(
     )
     if delivered and chat_id:
         _mark_user_shown_in_new(chat_id, visible)
+    return delivered
 
 
 async def movie_new_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -27428,7 +27478,77 @@ async def help_close_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         asyncio.create_task(_send_auto_delete(context.bot, chat_id, "Закрыто"))
 
 
-async def movie_new_show_releases(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+def _movie_view_for_message(context, message) -> str | None:
+    data = context.user_data
+    key = _telegram_edit_message_key(message)
+    if (key and data.get("srch_source") == "movie_discovery"
+            and key == data.get("srch_movie_message")):
+        return data.get("srch_movie_view")
+    return None
+
+
+async def _movie_search_busy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.callback_query.answer(
+        "Сначала завершите текущее действие или отмените его в предыдущем сообщении. Затем выберите фильм ещё раз.",
+        show_alert=True,
+    )
+
+
+async def _movie_stale_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.callback_query.answer(
+        "Эти кнопки устарели. Откройте /new и выберите фильм ещё раз.", show_alert=True,
+    )
+
+
+async def _movie_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int | None:
+    if not _movie_view_for_message(context, update.callback_query.message):
+        return await _movie_stale_action(update, context)
+    return await search_cancel(update, context)
+
+
+async def movie_new_result_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int | None:
+    """Only act on the release list actually shown by this Telegram message."""
+    query = update.callback_query
+    if not _is_allowed(update):
+        await query.answer("Недоступно", show_alert=True)
+        return None
+    _, action, view, number = query.data.split(":")
+    if view != _movie_view_for_message(context, query.message):
+        return await _movie_stale_action(update, context)
+    results = context.user_data.get("srch_results") or []
+    index = int(number)
+    if action == "page":
+        await query.answer()
+        if index == context.user_data.get("srch_results_page"):
+            return None
+        if index * SEARCH_PAGE_SIZE < len(results):
+            if await _safe_edit_callback(
+                query,
+                _build_results_text(results, context.user_data["srch_search_query"], index,
+                                    banner=context.user_data["srch_banner"]),
+                reply_markup=_search_results_keyboard(
+                    results, page=index, show_back_to_discovery=True, movie_view=view,
+                ),
+                parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True),
+            ):
+                context.user_data["srch_results_page"] = index
+        return None
+    if index >= len(results):
+        return await _movie_stale_action(update, context)
+    if action == "retry":
+        return await search_retry_dl(update, context)
+    if action == "queue":
+        return await search_queue_dl(update, context)
+    return await search_direct_download(update, context)
+
+
+async def _movie_show_during_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int | None:
+    # An expired film must not end a different, still usable search dialog.
+    result = await movie_new_show_releases(update, context)
+    return None if result == ConversationHandler.END else result
+
+
+async def movie_new_show_releases(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int | None:
     query = update.callback_query
     if not query:
         return ConversationHandler.END
@@ -27436,13 +27556,31 @@ async def movie_new_show_releases(update: Update, context: ContextTypes.DEFAULT_
         await query.answer("Недоступно", show_alert=True)
         return ConversationHandler.END
 
-    await query.answer()
+    if context.user_data.get("srch_series_bulk_action_running"):
+        return await _movie_search_busy(update, context)
     chat_id = query.message.chat.id if query.message else None
+    message_key = _telegram_edit_message_key(query.message)
+    pending = context.user_data.get("plex_pending")
+    pending_key = pending.get("message_key") if pending else None
+    data = query.data or ""
+    switching = data.startswith(("new:switch:", "new:resume:"))
+    if switching:
+        choice = pending.get("movie_choice") if pending else None
+        if not choice or choice[:2] != (data.split(":")[-1], message_key):
+            return await _movie_stale_action(update, context)
+        if data.startswith("new:resume:"):
+            pending.pop("movie_choice")
+            await movie_new_close_callback(update, context)
+            return None
+        data = choice[2]
+    elif pending_key and (pending_key[0] != chat_id or pending_key == message_key):
+        return await _movie_search_busy(update, context)
+    await query.answer()
     cache = _load_movie_discovery_cache()
     available = _movie_discovery_available_cards(cache)
     cards = available[:10]
     try:
-        parts = (query.data or "").split(":")
+        parts = data.split(":")
         index = int(parts[2])
         token = parts[3] if len(parts) > 3 else ""
     except (TypeError, ValueError):
@@ -27480,33 +27618,71 @@ async def movie_new_show_releases(update: Update, context: ContextTypes.DEFAULT_
         return ConversationHandler.END
 
     search_query = f"{card.get('title', '')} {card.get('year', '')}".strip()
+    if pending and not switching:
+        choice_token = uuid.uuid4().hex[:12]
+        if await _safe_edit_callback(
+            query,
+            f"Вы выбрали «{search_query}». Ещё открыто подтверждение предыдущей загрузки.\n\n"
+            "«Вернуться» закроет это сообщение и оставит подтверждение открытым. "
+            "«Отменить и открыть фильм» отменит только предыдущий запрос и покажет раздачи. "
+            "Начатые загрузки продолжатся.",
+            reply_markup=_movie_switch_keyboard(choice_token),
+        ):
+            pending["movie_choice"] = (choice_token, message_key, data)
+        return None
     banner = "🎬 Раздачи по выбранной новинке"
     if target_quality and not any(_movie_release_quality_label(release) == target_quality for release in releases):
         banner += f"\n⚠️ {target_quality} не найдено, показаны другие качества."
     releases[0]["recommended"] = True
+    view = uuid.uuid4().hex[:12]
+    # Commit the new selection only after Telegram has accepted the edit.
+    if not await _safe_edit_callback(
+        query,
+        _build_results_text(releases, search_query, 0, banner=banner),
+        reply_markup=_search_results_keyboard(
+            releases, page=0, show_back_to_discovery=True, movie_view=view,
+        ),
+        parse_mode="HTML",
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    ):
+        return None
+    if switching:
+        _cleanup_plex_pending(context.user_data.pop("plex_pending"))
+        if pending_key:
+            try:
+                await context.bot.delete_message(chat_id=pending_key[0], message_id=pending_key[1])
+            except TelegramError:
+                logger.debug("Cannot remove previous Plex confirmation", exc_info=True)
+    _cancel_didmean_prefetch(context)
+    _cancel_series_bulk_prefetch(context)
+    _clear_search_intent(context)
+    context.user_data["srch_movie_message"] = message_key
+    context.user_data["srch_movie_view"] = view
     context.user_data["srch_results"] = releases
     context.user_data["srch_results_page"] = 0
     context.user_data["srch_search_query"] = search_query
     context.user_data["srch_query"] = search_query
     context.user_data["srch_source"] = "movie_discovery"
     context.user_data["srch_banner"] = banner
-    await query.edit_message_text(
-        _build_results_text(releases, search_query, 0, banner=banner),
-        reply_markup=_search_results_keyboard(releases, page=0, show_back_to_discovery=True),
-        parse_mode="HTML",
-        link_preview_options=LinkPreviewOptions(is_disabled=True),
-    )
-    return SEARCH_RESULTS
+    return SEARCH_MOVIE_RESULTS
 
 
-async def movie_new_back(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+async def movie_new_back(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int | None:
     query = update.callback_query
     if not query:
         return ConversationHandler.END
+    if not _is_allowed(update):
+        await query.answer("Недоступно", show_alert=True)
+        return None
     chat_id = query.message.chat.id if query.message else None
     await query.answer()
     cache = _load_movie_discovery_cache()
-    await _show_movie_discovery_list(cache, chat_id, "back", partial(_safe_edit_callback, query))
+    delivered = await _show_movie_discovery_list(cache, chat_id, "back", partial(_safe_edit_callback, query))
+    if not delivered or not _movie_view_for_message(context, query.message):
+        return None
+    for key in ("srch_movie_message", "srch_movie_view", "srch_results", "srch_results_page",
+                "srch_source", "srch_banner"):
+        context.user_data.pop(key, None)
     return ConversationHandler.END
 
 
@@ -28488,6 +28664,7 @@ async def _do_process_torrent(
             _cleanup_plex_pending(previous)
         context.user_data["plex_pending"] = {
             "type": "torrent", "temp_path": str(temp_path), "safe_name": safe_name,
+            "message_key": _telegram_edit_message_key(progress_message),
             "retry_message_id": _message_id_from_message(progress_message),
         }
         keep_for_retry = True
@@ -28522,6 +28699,7 @@ async def _process_magnet_uri(update: Update, context: ContextTypes.DEFAULT_TYPE
                 progress_message = await update.message.reply_text(_magnet_wait_text(0, 8))
                 context.user_data["plex_pending"] = {
                     "type": "magnet",
+                    "message_key": _telegram_edit_message_key(progress_message),
                     "magnet_uri": magnet_uri,
                 }
                 await _safe_edit_message(
@@ -28540,6 +28718,7 @@ async def _process_magnet_uri(update: Update, context: ContextTypes.DEFAULT_TYPE
                     progress_message = await update.message.reply_text(_magnet_wait_text(0, 8))
                     context.user_data["plex_pending"] = {
                         "type": "magnet",
+                        "message_key": _telegram_edit_message_key(progress_message),
                         "magnet_uri": magnet_uri,
                         "plex_old_season_key": series_check.season.rating_key,
                         "plex_action": series_check.action,
@@ -29720,6 +29899,7 @@ async def handle_doc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             if plex_check is not None:
                 context.user_data["plex_pending"] = {
                     "type": "torrent",
+                    "message_key": _telegram_edit_message_key(progress_message),
                     "temp_path": str(temp_path),
                     "safe_name": safe_name,
                 }
@@ -29738,6 +29918,7 @@ async def handle_doc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 if series_check is not None:
                     context.user_data["plex_pending"] = {
                         "type": "torrent",
+                        "message_key": _telegram_edit_message_key(progress_message),
                         "temp_path": str(temp_path),
                         "safe_name": safe_name,
                         "plex_old_season_key": series_check.season.rating_key,
@@ -29978,7 +30159,8 @@ def main() -> None:
                 search_jackett_check_entry,
                 pattern=rf"^{SUB_CALLBACK_PREFIX}:jackett_view:",
             ),
-            CallbackQueryHandler(movie_new_show_releases, pattern=r"^new:show:\d+(?::[0-9a-f]{12})?$"),
+            CallbackQueryHandler(movie_new_show_releases, pattern=_MOVIE_SHOW_PATTERN),
+            CallbackQueryHandler(movie_new_back, pattern=r"^new:back$"),
             CallbackQueryHandler(movie_new_notification_download, pattern=r"^new:dl:[0-9a-f]{10}:\d+$"),
             # Re-run the last search from an error message (conversation already ended).
             CallbackQueryHandler(search_retry, pattern=rf"^{SEARCH_CALLBACK_PREFIX}:retry$"),
@@ -30069,10 +30251,17 @@ def main() -> None:
                     CallbackQueryHandler(search_switch_trackers, pattern=rf"^{SEARCH_CALLBACK_PREFIX}:switch_trackers$"),
                     CallbackQueryHandler(search_direct_rutracker, pattern=rf"^{SEARCH_CALLBACK_PREFIX}:direct_rt$"),
                     CallbackQueryHandler(search_cancel, pattern=rf"^{SEARCH_CALLBACK_PREFIX}:cancel"),
-                    CallbackQueryHandler(movie_new_back, pattern=r"^new:back$"),
                     # New text → treat as a fresh query, restarting the flow.
                     MessageHandler(filters.TEXT & ~filters.COMMAND, text_message_entry),
                     # New voice → re-transcribe and restart with the new query.
+                    MessageHandler(filters.VOICE, voice_message_entry),
+                ],
+                SEARCH_MOVIE_RESULTS: [
+                    CallbackQueryHandler(movie_new_result_action, pattern=_MOVIE_RESULT_PATTERN),
+                    CallbackQueryHandler(_movie_cancel, pattern=rf"^{SEARCH_CALLBACK_PREFIX}:cancel$"),
+                    # A numbered button from a regular search must never index a movie list.
+                    CallbackQueryHandler(_movie_stale_action, pattern=rf"^{SEARCH_CALLBACK_PREFIX}:"),
+                    MessageHandler(filters.TEXT & ~filters.COMMAND, text_message_entry),
                     MessageHandler(filters.VOICE, voice_message_entry),
                 ],
                 SEARCH_SEASON_SELECT: [
@@ -30100,6 +30289,8 @@ def main() -> None:
                     MessageHandler(filters.TEXT & ~filters.COMMAND, text_message_entry),
                 ],
                 SEARCH_PLEX_CONFIRM: [
+                    CallbackQueryHandler(_movie_show_during_search, pattern=_MOVIE_SHOW_PATTERN),
+                    CallbackQueryHandler(_movie_search_busy, pattern=_MOVIE_NAV_PATTERN),
                     CallbackQueryHandler(plex_confirm_download, pattern=r"^plex:confirm$"),
                     CallbackQueryHandler(plex_upgrade_download, pattern=r"^plex:upgrade$"),
                     CallbackQueryHandler(plex_cancel_download, pattern=r"^plex:cancel$"),
@@ -30109,15 +30300,22 @@ def main() -> None:
                     CallbackQueryHandler(search_timeout),
                 ],
                 ConversationHandler.WAITING: [
+                    CallbackQueryHandler(_movie_search_busy, pattern=_MOVIE_NAV_PATTERN),
                     CallbackQueryHandler(search_cancel, pattern=rf"^{SEARCH_CALLBACK_PREFIX}:cancel"),
                 ],
             },
-            fallbacks=[CommandHandler("cancel", search_cancel)],
+            fallbacks=[
+                CommandHandler("cancel", search_cancel),
+                CallbackQueryHandler(_movie_show_during_search, pattern=_MOVIE_SHOW_PATTERN),
+                CallbackQueryHandler(movie_new_back, pattern=r"^new:back$"),
+            ],
             per_user=True,
             per_chat=True,
             conversation_timeout=600,
         )
     )
+    # No matching movie conversation (e.g. restarted or switched to another search).
+    app.add_handler(CallbackQueryHandler(_movie_stale_action, pattern=_MOVIE_RESULT_PATTERN))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_doc))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(CallbackQueryHandler(sub_callback, pattern=f"^{SUB_CALLBACK_PREFIX}:"))
