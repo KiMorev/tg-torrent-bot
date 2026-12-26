@@ -1,9 +1,10 @@
 """Jackett torrent indexer client — Torznab API.
 
-All methods are synchronous; call via asyncio.to_thread() from bot handlers.
+Foreground calls are synchronous. Background searches have their own async HTTP pool.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import threading
@@ -11,6 +12,7 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 
+import aiohttp
 import requests
 
 logger = logging.getLogger("tg_torrent_drop")
@@ -99,6 +101,32 @@ class JackettIndexerStatus:
         if self.status == 2:
             return True
         return self.results > 0
+
+
+@dataclass
+class IndexerReply:
+    status: JackettIndexerStatus
+    rows: list[JackettResult]
+    seconds: float
+    failure: str = ""
+
+
+def _indexer_info(item: dict) -> dict:
+    info = {"id": item["id"], "name": item.get("name") or item["id"]}
+    # Jackett's caps are Torznab category IDs. Missing metadata is not a veto.
+    caps = item.get("caps")
+    ids = set()
+    if isinstance(caps, list):
+        for cap in caps:
+            if isinstance(cap, dict):
+                value = str(cap.get("ID", cap.get("id", "")))
+                if re.fullmatch(r"[1-9][0-9]{3}", value):
+                    ids.add(int(value))
+    if ids:
+        info["movies"] = any(2000 <= c < 3000 for c in ids)
+    elif isinstance(item.get("potatoenabled"), bool):
+        info["movies"] = item["potatoenabled"]
+    return info
 
 
 def _synchronized(method):
@@ -193,8 +221,8 @@ class JackettClient:
         self._session.headers.update({"User-Agent": "tg-torrent-bot/1.0"})
 
     @_synchronized
-    def get_indexers(self) -> list[dict]:
-        """Return list of configured indexers as [{"id": ..., "name": ...}].
+    def get_indexers(self, *, include_categories: bool = False) -> list[dict]:
+        """Return configured indexers with optional movie capability for discovery.
         Raises JackettError on failure.
         """
         url = f"{self._base_url}/api/v2.0/indexers"
@@ -226,9 +254,9 @@ class JackettClient:
                     raise JackettError(_STARTUP_ERROR)
                 if isinstance(data, list):
                     return [
-                        {"id": i.get("id", ""), "name": i.get("name") or i.get("id", "")}
+                        _indexer_info(i) if include_categories else {"id": i["id"], "name": i.get("name") or i["id"]}
                         for i in data
-                        if i.get("configured") and i.get("id")
+                        if isinstance(i, dict) and i.get("configured") and i.get("id")
                     ]
             return []
         except JackettError:
@@ -236,14 +264,83 @@ class JackettClient:
         except requests.RequestException as e:
             raise JackettError(f"Ошибка получения индексеров: {_sanitize_error_text(e, self._api_key)}") from e
 
-    def get_indexers_if_idle(self) -> list[dict] | None:
-        """Return configured indexers only if no other Jackett request is active."""
-        if not self._lock.acquire(blocking=False):
-            return None
+    def discovery_indexers(self) -> list[dict]:
+        """Do not hold the manual search/download lock during background inventory."""
+        client = JackettClient(self._base_url, self._api_key)
         try:
-            return self.get_indexers()
+            return client.get_indexers(include_categories=True)
         finally:
-            self._lock.release()
+            client._session.close()
+
+    def _isolated_results(self, body: str, tracker: str) -> tuple[list[JackettResult], JackettIndexerStatus | None]:
+        """Accept only the requested tracker, even if a proxy ignores Tracker[]."""
+        statuses = self.parse_indexer_statuses(body)
+        status = next((s for s in statuses if s.indexer_id == tracker), None)
+        aliases = {tracker}
+        if status and status.name:
+            aliases.add(status.name.lower())
+        rows = [row for row in self._parse_json_results(body, None) if row.tracker.lower() in aliases]
+        if rows:
+            for row in rows:
+                row.tracker = tracker
+            # Real rows are useful even if Jackett lost the per-indexer report.
+            status = JackettIndexerStatus(tracker, status.name if status else tracker, 2, len(rows), "")
+        elif status:
+            status.error = _sanitize_error_text(status.error, self._api_key)
+        return rows, status
+
+    async def search_isolated(
+        self, query: str, indexers: list[str], *, categories: str = "2000", timeout: float = 15,
+    ) -> list[IndexerReply]:
+        """One Tracker[] per request. Never touch the foreground session or its last statuses."""
+        ids = list(dict.fromkeys(t.strip().lower() for t in indexers if t.strip() and t.strip().lower() != "all"))
+        if not ids:
+            return []
+        # Wait for a slot *before* starting the HTTP deadline. A queued fast
+        # indexer must get its own chance even if the first three time out.
+        slots = asyncio.Semaphore(3)
+        url = f"{self._base_url}/api/v2.0/indexers/all/results"
+
+        async def fetch(tracker: str) -> IndexerReply:
+            async with slots:
+                started = time.monotonic()
+                params = {"apikey": self._api_key, "Query": query, "Tracker[]": tracker}
+                if categories:
+                    params["Category[]"] = categories
+                try:
+                    async with session.get(url, params=params, allow_redirects=False) as response:
+                        if response.status != 200:
+                            failure = f"HTTP {response.status}"
+                        else:
+                            rows, status = self._isolated_results(await response.text(), tracker)
+                            if status is not None:
+                                return IndexerReply(status, rows, time.monotonic() - started)
+                            failure = "missing_report"
+                except TimeoutError:
+                    failure = "timeout"
+                except aiohttp.ClientError:
+                    failure = "network"
+                except (JackettError, ValueError, TypeError, AttributeError, OverflowError):
+                    failure = "invalid_response"
+                # Exception text may contain a URL with the API key.
+                status = JackettIndexerStatus(tracker, tracker, 1, 0, failure)
+                return IndexerReply(status, [], time.monotonic() - started, failure)
+
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=timeout, connect=min(5, timeout), ceil_threshold=60),
+            headers={"User-Agent": "tg-torrent-bot/1.0"}, trust_env=True,
+        ) as session:
+            return await asyncio.gather(*(fetch(tracker) for tracker in ids))
+
+    def foreground_idle(self) -> bool:
+        """Check the foreground lock without holding it during a background request."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        self._lock.release()
+        return True
+
+    def get_indexers_if_idle(self) -> list[dict] | None:
+        return self.discovery_indexers() if self.foreground_idle() else None
 
     def warmup(
         self,

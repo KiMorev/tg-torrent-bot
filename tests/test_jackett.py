@@ -1,4 +1,6 @@
+import asyncio
 import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
 import threading
 import json
 
@@ -196,6 +198,96 @@ class WarmupTests(unittest.TestCase):
             client._lock.release()
 
         self.assertIsNone(result)
+
+
+class IsolatedSearchTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.client = JackettClient("http://jackett.local:9117", "private-key")
+
+    @staticmethod
+    def response(payload, status=200):
+        response = MagicMock(status=status, text=AsyncMock(return_value=json.dumps(payload)))
+        return MagicMock(__aenter__=AsyncMock(return_value=response))
+
+    def test_category_metadata_and_unknown_capabilities(self):
+        self.client._session = SequenceSession([FakeResponse(json_data=[
+            {"id": "tv-only", "configured": True, "caps": [{"ID": "5000"}]},
+            {"id": "film", "configured": True, "caps": [{"id": 2040}]},
+            {"id": "unknown", "configured": True, "caps": []},
+            {"id": "legacy", "configured": True, "potatoenabled": False},
+        ])])
+        items = self.client.get_indexers(include_categories=True)
+        self.assertEqual([i.get("movies") for i in items], [False, True, None, False])
+
+    async def test_concurrent_search_caps_inflight_and_leaves_manual_session_free(self):
+        busy = set()
+        ready, release = asyncio.Event(), asyncio.Event()
+        started = []
+        client = self.client
+        client._session = SequenceSession([FakeResponse(text='{"Results":[],"Indexers":[]}')])
+
+        class Request:
+            def __init__(self, url, *, params, allow_redirects):
+                self.tracker = params["Tracker[]"]
+                started.append((self.tracker, params["Category[]"]))
+
+            async def __aenter__(self):
+                busy.add(self.tracker)
+                if len(busy) == 3:
+                    ready.set()
+                await release.wait()
+                return self
+
+            status = 200
+
+            async def text(self):
+                return json.dumps({"Indexers": [{"ID": self.tracker, "Status": 2}], "Results": []})
+
+            async def __aexit__(self, *args):
+                busy.remove(self.tracker)
+
+        with patch("jackett.aiohttp.ClientSession.get", new=Request):
+            run = asyncio.create_task(client.search_isolated("film", ["a", "b", "c", "d", "all", "a"]))
+            try:
+                await asyncio.wait_for(ready.wait(), timeout=2)
+                self.assertEqual(busy, {"a", "b", "c"})
+                self.assertTrue(await asyncio.to_thread(client.foreground_idle))
+                self.assertEqual(await asyncio.to_thread(client.search, "manual", categories=""), [])
+            finally:
+                release.set()
+                replies = await run
+        self.assertEqual(started, [(t, "2000") for t in "abcd"])
+        self.assertTrue(all(r.status.is_ok for r in replies))
+        self.assertEqual(client._session.calls, 1)
+        self.assertEqual(client.get_last_indexer_statuses(), [])
+
+    async def test_failures_are_local_and_never_expose_request_url(self):
+        def get(url, *, params, **kwargs):
+            tracker = params["Tracker[]"]
+            if tracker == "slow":
+                raise asyncio.TimeoutError("private-key")
+            if tracker == "bad":
+                return self.response({}, status=503)
+            if tracker == "missing":
+                return self.response({"Results": [], "Indexers": [{"ID": "other", "Status": 2}]})
+            if tracker == "broken":
+                return self.response({"NotResults": []})
+            return self.response({"Results": [
+                {"Title": "Good", "TrackerId": "fast"},
+                {"Title": "Other", "TrackerId": "other"},
+            ]})
+
+        with patch("jackett.aiohttp.ClientSession.get", side_effect=get):
+            replies = await self.client.search_isolated("film", ["slow", "bad", "missing", "broken", "fast"])
+        self.assertEqual([r.failure for r in replies], ["timeout", "HTTP 503", "missing_report", "invalid_response", ""])
+        self.assertNotIn("private-key", repr(replies))
+        self.assertTrue(replies[-1].status.is_ok)
+        self.assertEqual([row.title for row in replies[-1].rows], ["Good"])
+
+    async def test_cancellation_is_not_converted_to_an_indexer_failure(self):
+        with patch("jackett.aiohttp.ClientSession.get", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.client.search_isolated("film", ["a"])
 
 
 class ParseJsonResultsTests(unittest.TestCase):

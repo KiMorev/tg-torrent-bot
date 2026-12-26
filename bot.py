@@ -135,7 +135,7 @@ from keyboards import (
     users_keyboard,
     movie_trackers_keyboard,
 )
-from jackett import JackettError, JackettMagnetRedirect, JackettResult
+from jackett import IndexerReply, JackettError, JackettMagnetRedirect, JackettResult
 import jackett_guard as _jackett_guard
 from jackett_subscriptions import (
     JACKETT_SUBSCRIPTION_SCHEMA,
@@ -962,30 +962,6 @@ def _record_jackett_guard_statuses(statuses: Iterable, *, source: str, query: st
     return events
 
 
-def _record_jackett_guard_batch_failure(
-    indexer_ids: Iterable[str],
-    *,
-    error_kind: str,
-    error: str,
-    source: str,
-    query: str,
-) -> list[dict]:
-    ids = [_jackett_guard.normalize_indexer_id(indexer_id) for indexer_id in indexer_ids]
-    ids = [indexer_id for indexer_id in ids if indexer_id]
-    if not ids:
-        return []
-    state, events = _jackett_guard.record_batch_failure(
-        _load_jackett_guard_state(),
-        ids,
-        error_kind=error_kind,
-        error=error,
-        source=source,
-        query=query,
-    )
-    _save_jackett_guard_state(state)
-    return events
-
-
 def _jackett_guard_unready_ids() -> set[str]:
     return _jackett_guard.unready_indexer_ids(_load_jackett_guard_state())
 
@@ -1038,9 +1014,42 @@ async def _jackett_warmup_indexer_pool() -> tuple[list[str], str]:
     return [idx["id"] for idx in indexers if isinstance(idx, dict) and idx.get("id")], ""
 
 
-def _jackett_movie_discovery_search(search_query: str) -> tuple[list[JackettResult], list]:
+async def _jackett_movie_discovery_search(
+    query: str, active: set[str], paused: set[str], counts: dict[str, Counter],
+) -> list[IndexerReply]:
+    """Query each movie source independently, even when JACKETT_INDEXERS=all."""
     assert jackett_client is not None
-    return jackett_client.search_with_statuses(search_query, categories="2000", all_results=True)
+    targets = sorted(active - paused)
+    if not targets:
+        return []
+    replies = await jackett_client.search_isolated(query, targets)
+    # Preserve the old category fallback only for a confirmed empty search,
+    # not for each empty tracker when the other sources returned movies.
+    attempts = replies
+    if replies and all(r.status.is_ok and not r.rows for r in replies):
+        replies = await jackett_client.search_isolated(query, targets, categories="")
+        attempts = attempts + replies
+    for reply in attempts:
+        status = reply.status
+        tracker = status.indexer_id
+        row = counts.setdefault(tracker, Counter())
+        row["max_ms"] = max(row["max_ms"], round(reply.seconds * 1000))
+        row["requests"] += 1
+        if not status.is_ok:
+            # A transport timeout can leave Jackett/FlareSolverr working long
+            # after we stop waiting. Do not queue more work on that source.
+            manual = _jackett_guard.classify_error(error=status.error) == _jackett_guard.STATE_MANUAL_REQUIRED
+            timed_out = reply.failure == "timeout" or "timeout" in status.error.lower()
+            if reply.failure or manual or timed_out:
+                paused.add(tracker)
+            if timed_out:
+                row["timeouts"] += 1
+        logger.info(
+            "movie_discovery: indexer=%s query=%r elapsed_ms=%d results=%d outcome=%s",
+            tracker, query, round(reply.seconds * 1000), len(reply.rows),
+            reply.failure or ("ok" if status.is_ok else "failed"),
+        )
+    return replies
 
 
 def _jackett_failed_statuses_for_selection(statuses: Iterable, selected_ids: Iterable[str]) -> list:
@@ -1092,22 +1101,19 @@ async def _run_jackett_warmup_once(
             "last_error": pool_error,
             "last_checked": _format_warmup_dt(now_ts),
         })
-        logger.info("jackett_warmup: %s before search reason=%s", state, pool_error)
+        if source == "guardian":
+            logger.info("jackett_guard: retry skipped before search reason=%s", pool_error)
+        else:
+            logger.info("jackett_warmup: %s before search reason=%s", state, pool_error)
         return dict(_JACKETT_WARMUP_STATUS)
 
+    due = _jackett_guard_due_indexers(pool, limit=JACKETT_WARMUP_BATCH_SIZE)
     if target_indexers is not None:
-        pool_set = set(pool)
-        batch = [
-            indexer_id
-            for indexer_id in dict.fromkeys(
-                _jackett_guard.normalize_indexer_id(indexer_id)
-                for indexer_id in target_indexers
-            )
-            if indexer_id and indexer_id in pool_set
-        ]
+        targets = {_jackett_guard.normalize_indexer_id(t) for t in target_indexers}
+        batch = [t for t in due if t in targets]
     else:
-        due = _jackett_guard_due_indexers(pool, limit=JACKETT_WARMUP_BATCH_SIZE)
-        batch = due or _jackett_warmup_next_batch(pool)
+        unready = _jackett_guard_unready_ids()
+        batch = due or _jackett_warmup_next_batch([t for t in pool if t not in unready])
     if not batch:
         _JACKETT_WARMUP_STATUS.update({
             "enabled": True,
@@ -1119,70 +1125,50 @@ async def _run_jackett_warmup_once(
         return dict(_JACKETT_WARMUP_STATUS)
 
     assert jackett_client is not None
-    result = await asyncio.to_thread(
-        jackett_client.warmup,
-        JACKETT_WARMUP_QUERY,
-        indexers=batch,
-        timeout=(5.0, 10.0),
-    )
-    checked_at = _format_warmup_dt(time.time())
-    if result.get("ok"):
-        _JACKETT_WARMUP_STATUS.update({
-            "enabled": True,
-            "last_state": "ok",
-            "last_ok": checked_at,
-            "last_checked": checked_at,
-            "last_error": "",
-            "last_indexers": batch,
-            "last_results_count": int(result.get("results_count") or 0),
-            "last_elapsed_seconds": result.get("elapsed_seconds"),
-            "failed_indexers": result.get("failed_indexers") or [],
-        })
-        logger.info(
-            "jackett_warmup: success indexers=%s results=%s elapsed=%ss",
-            ",".join(batch),
-            result.get("results_count"),
-            result.get("elapsed_seconds"),
+    if ((_movie_discovery_refresh_lock and _movie_discovery_refresh_lock.locked())
+            or _JACKETT_WARMUP_STATUS.get("running") or not jackett_client.foreground_idle()):
+        return {**_JACKETT_WARMUP_STATUS, "last_state": "skipped", "last_error": "busy"}
+    if source == "guardian":
+        logger.info("jackett_guard: targeted retry indexers=%s", ",".join(batch))
+    _JACKETT_WARMUP_STATUS["running"] = True
+    started = time.monotonic()
+    try:
+        replies = await jackett_client.search_isolated(
+            JACKETT_WARMUP_QUERY, batch, categories="2000,5000,5070", timeout=10,
         )
-        statuses = result.get("indexer_statuses") or []
-        events = _record_jackett_guard_statuses(statuses, source=source, query=JACKETT_WARMUP_QUERY)
-        if not statuses and len(batch) == 1:
-            state, event = _jackett_guard.record_success(
-                _load_jackett_guard_state(),
-                batch[0],
-                source=source,
-                query=JACKETT_WARMUP_QUERY,
-                results=int(result.get("results_count") or 0),
-            )
-            _save_jackett_guard_state(state)
-            if event:
-                events.append(event)
-        if events:
-            logger.info(
-                "jackett_guard: warmup events=%s",
-                ",".join(f"{e.get('indexer_id')}:{e.get('kind')}" for e in events),
-            )
-    else:
-        state = "skipped" if result.get("skipped") else "failed"
-        error = str(result.get("reason") or result.get("error") or result.get("error_kind") or "unknown")
-        _JACKETT_WARMUP_STATUS.update({
-            "enabled": True,
-            "last_state": state,
-            "last_checked": checked_at,
-            "last_error": error,
-            "last_error_kind": result.get("error_kind", ""),
-            "last_indexers": batch,
-            "last_elapsed_seconds": result.get("elapsed_seconds"),
-        })
-        logger.info("jackett_warmup: %s indexers=%s error=%s", state, ",".join(batch), error)
-        if not result.get("skipped"):
-            _record_jackett_guard_batch_failure(
-                batch,
-                error_kind=str(result.get("error_kind") or ""),
-                error=error,
-                source=source,
-                query=JACKETT_WARMUP_QUERY,
-            )
+    finally:
+        _JACKETT_WARMUP_STATUS.pop("running", None)
+    # A slow tracker must not mark its healthy neighbours as failed.
+    checked_at = _format_warmup_dt(time.time())
+    failed = [r for r in replies if not r.status.is_ok]
+    success = any(r.status.is_ok for r in replies)
+    _JACKETT_WARMUP_STATUS.update({
+        "enabled": True,
+        "last_state": "ok" if success else "failed",
+        "last_checked": checked_at,
+        "last_indexers": batch,
+        "last_results_count": sum(r.status.results for r in replies),
+        "last_elapsed_seconds": round(time.monotonic() - started, 3),
+        "failed_indexers": [r.status.indexer_id for r in failed],
+        "last_error": "" if success else "Нет успешных ответов индексеров",
+        "last_error_kind": "" if success else next((r.failure for r in failed if r.failure), "indexer"),
+    })
+    if success:
+        _JACKETT_WARMUP_STATUS["last_ok"] = checked_at
+    events = _record_jackett_guard_statuses(
+        [r.status for r in replies], source=source, query=JACKETT_WARMUP_QUERY,
+    )
+    logger.info(
+        "jackett_warmup: %s indexers=%s failed=%s elapsed=%ss",
+        _JACKETT_WARMUP_STATUS["last_state"], ",".join(batch),
+        ",".join(_JACKETT_WARMUP_STATUS["failed_indexers"]) or "none",
+        _JACKETT_WARMUP_STATUS["last_elapsed_seconds"],
+    )
+    if events:
+        logger.info(
+            "jackett_guard: warmup events=%s",
+            ",".join(f"{e.get('indexer_id')}:{e.get('kind')}" for e in events),
+        )
     return dict(_JACKETT_WARMUP_STATUS)
 
 
@@ -2089,11 +2075,21 @@ def _format_admin_movie_discovery_details() -> str:
         if (cache.get("last_degraded_refresh") or {}).get("rejected"):
             lines.append("Последняя попытка. В /new сохранён предыдущий список.")
         lines.append("Получено → прошло фильтры · из кэша · без дублей · исключено · фильмов до КП")
+        rows_start = len(lines)
         for tracker, row in list(stats.items())[:25]:
             if not isinstance(row, dict):
                 continue
             label = "RT напрямую" if tracker == "@direct" else html_module.escape(_tracker_abbr(tracker))
+            if row.get("unsupported"):
+                lines.append(f"• {label} · нет категории «Фильмы»")
+                continue
             suffix = f" · ошибок {row['failures']}" if row.get("failures") else ""
+            if row.get("requests"):
+                suffix += f" · макс. {row['max_ms'] / 1000:.3f} с"
+            if row.get("timeouts"):
+                suffix += " · тайм-аут"
+            if row.get("paused"):
+                suffix += f" · пропусков {row['paused']}"
             if row.get("limited"):
                 suffix += f" · сверх лимита {row['limited']}"
             lines.append(
@@ -2101,7 +2097,9 @@ def _format_admin_movie_discovery_details() -> str:
                 f"{row.get('restored', 0)} · {row.get('after_dedup', 0)} · "
                 f"{row.get('excluded', 0)} · {row.get('movies', 0)}{suffix}"
             )
-        if len(stats) > 25:
+        while len(lines) > rows_start and len("\n".join(lines)) > 3450:
+            lines.pop()
+        if len(stats) > len(lines) - rows_start:
             lines.append("Остальные трекеры — в файле диагностики /new.")
 
     # KP API section — separate block. Only meaningful if KP is enabled.
@@ -3693,13 +3691,18 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
 
     # --- Tracker monitoring: detect removed Jackett trackers ---
     md_settings = _load_movie_discovery_settings()
-    known_tracker_ids: set[str] = set(md_settings.get("jackett_trackers_known") or [])
+    known_tracker_ids = {str(t).lower() for t in md_settings.get("jackett_trackers_known") or []}
     current_tracker_ids: set[str] = set()
+    unsupported: set[str] = set()
     tracker_lookup_ok = False
     if jackett_client is not None:
         try:
-            indexers = await asyncio.to_thread(jackett_client.get_indexers)
-            current_tracker_ids = {idx["id"] for idx in indexers if idx.get("id")}
+            indexers = await asyncio.to_thread(jackett_client.discovery_indexers)
+            current_tracker_ids = {idx["id"].lower() for idx in indexers if idx.get("id")}
+            unsupported = {
+                idx["id"].lower() for idx in indexers if idx.get("id")
+                and not idx.get("movies", idx["id"].lower() != "eztv")
+            }
             tracker_lookup_ok = True
         except Exception:
             logger.warning("Failed to get Jackett indexers for tracker monitoring", exc_info=True)
@@ -3713,6 +3716,8 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
             md_settings["jackett_trackers_enabled"] = updated_enabled if updated_enabled else None
     if current_tracker_ids or known_tracker_ids:
         md_settings["jackett_trackers_known"] = sorted(current_tracker_ids or known_tracker_ids)
+        if tracker_lookup_ok:
+            md_settings["jackett_non_movie_ids"] = sorted(unsupported)
         _save_movie_discovery_settings(md_settings)
 
     enabled_ids: set[str] | None = (
@@ -3742,7 +3747,19 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
     failed_by_query: dict[str, set[str]] = {}
     tracker_counts: dict[str, Counter] = {}
     jackett_rt_statuses: list[bool] = []
-    rt_expected = "rutracker" in (guard_pool_ids if guard_pool_ids is not None else known_tracker_ids)
+    pool = set(guard_pool_ids if guard_pool_ids is not None else known_tracker_ids)
+    pool.discard("all")
+    if not tracker_lookup_ok:
+        unsupported = set(md_settings.get("jackett_non_movie_ids") or []) | {"eztv"}
+    unsupported &= pool
+    movie_pool = pool - unsupported
+    for tracker in unsupported:
+        tracker_counts[tracker] = Counter(unsupported=1)
+    guard = _load_jackett_guard_state()
+    paused = _jackett_guard.unready_indexer_ids(guard, pool=movie_pool) - set(
+        _jackett_guard.due_indexer_ids(guard, pool=movie_pool)
+    )
+    rt_expected = "rutracker" in movie_pool
     rt_selected = enabled_ids is None or "rutracker" in enabled_ids
     direct_calls = direct_paused = jackett_rt_served = 0
 
@@ -3760,7 +3777,17 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
 
         if jackett_client is not None:
             try:
-                results, statuses = await asyncio.to_thread(_jackett_movie_discovery_search, search_query)
+                if not pool and not tracker_lookup_ok:
+                    raise JackettError("Cannot determine configured Jackett indexers")
+                for tracker in paused:
+                    tracker_counts.setdefault(tracker, Counter())["paused"] += 1
+                failed.update(paused)
+                failed_indexer_ids.update(paused)
+                replies = await _jackett_movie_discovery_search(
+                    search_query, movie_pool, paused, tracker_counts,
+                )
+                results = [row for reply in replies for row in reply.rows]
+                statuses = [reply.status for reply in replies]
                 source_counts["jackett_raw"] += len(results)
                 received_at = datetime.now(DISPLAY_TIMEZONE).isoformat()
                 _record_jackett_guard_statuses(statuses, source="movie_discovery", query=search_query)
@@ -3787,8 +3814,8 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
                     stats["failures"] += 1
                     logger.warning(
                         "movie_discovery: Jackett indexer %r failed for %r "
-                        "(status=%d results=%d error=%r) — will supplement from prev",
-                        st.indexer_id, search_query, st.status, st.results, st.error[:120],
+                        "(status=%d results=%d) — will supplement from prev",
+                        st.indexer_id, search_query, st.status, st.results,
                     )
                 if rt_expected and not rt_served and "rutracker" not in failed:
                     # A missing report without rows is not a confirmed empty search.
@@ -3867,7 +3894,7 @@ async def _refresh_movie_discovery_cache_inner(max_stale_kp_refresh: int | None 
             failed_query_specs.append((query_year, query_quality))
             logger.warning("movie_discovery: query %r unavailable sources=%s", search_query, sorted(failed))
 
-    guard_unready = _jackett_guard_unready_summary(enabled_ids, guard_pool_ids)
+    guard_unready = _jackett_guard_unready_summary(enabled_ids, movie_pool)
     guard_unready_indexer_ids = set(guard_unready["enabled"]) | set(guard_unready["disabled"])
     if guard_unready_indexer_ids:
         logger.info(
@@ -5225,7 +5252,8 @@ async def _jackett_guardian_loop(app: "Application") -> None:
         return
 
     min_sleep = 30.0
-    max_sleep = 3600.0
+    # Notice new failures promptly without polling Jackett while everything is healthy.
+    max_sleep = 60.0
     logger.info("jackett_guard: loop started")
     try:
         while True:
@@ -5234,14 +5262,9 @@ async def _jackett_guardian_loop(app: "Application") -> None:
                 delay = max(min_sleep, min(max_sleep, delay))
                 await asyncio.sleep(delay)
 
-                pool, pool_error = await _jackett_warmup_indexer_pool()
-                if pool_error:
-                    logger.info("jackett_guard: retry skipped before search reason=%s", pool_error)
-                    continue
-                due = _jackett_guard_due_indexers(pool, limit=JACKETT_WARMUP_BATCH_SIZE)
+                due = _jackett_guard_due_indexers(_jackett_guard_unready_ids())
                 if not due:
                     continue
-                logger.info("jackett_guard: targeted retry indexers=%s", ",".join(due))
                 await _run_jackett_warmup_once(due, source="guardian")
             except asyncio.CancelledError:
                 raise
