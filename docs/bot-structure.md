@@ -41,6 +41,7 @@
 | Точка | Назначение |
 |---|---|
 | `bot.py::main` | Создаёт Telegram `Application`, регистрирует команды, callback handlers, `ConversationHandler`, обработчики документов и реакций. |
+| `ConversationHandler` в `bot.py::main` | `JobQueue` из `python-telegram-bot[job-queue]` завершает диалоги поиска и подготовки рассылки через 600 секунд бездействия. Для поиска `search_timeout` очищает результаты и временный файл ожидающего подтверждения Plex. |
 | `bot.py::setup_bot_commands` / `shutdown_background_services` | Обновляет меню команд, чистит temp-dir, запускает фоновые задачи через managed task registry и гасит их на `post_stop`; при `YOUTUBE_DOWNLOADS_ENABLED=true` запускает YouTube worker и автообновление YouTube status cards. |
 | `plex_webhooks.py` | Optional `aiohttp` endpoint `POST /plex/webhook` и `GET /plex/webhook/health`; webhook будит активные Plex polling tasks, но не заменяет lookup. |
 | `config.py::load_settings` | Единственная точка чтения переменных окружения и дефолтов. |

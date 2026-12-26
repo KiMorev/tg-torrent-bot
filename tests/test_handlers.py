@@ -2946,6 +2946,9 @@ class MovieButtonRoutingTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(type(self.app.bot), "initialize"):
             await self.app.initialize()
         self.addAsyncCleanup(self.app.shutdown)
+        self.assertIsNotNone(self.app.job_queue, "Install python-telegram-bot[job-queue]")
+        await self.app.job_queue.start()
+        self.addAsyncCleanup(self.app.job_queue.stop)
         keyboard = bot._movie_discovery_keyboard(self.cache["cards"][:10])
         self.first, self.second = [row[0].callback_data for row in keyboard.inline_keyboard[:2]]
 
@@ -2970,6 +2973,21 @@ class MovieButtonRoutingTests(unittest.IsolatedAsyncioTestCase):
     def buttons(self):
         keyboard = self.edit.await_args.kwargs["reply_markup"]
         return {b.text: b.callback_data for row in keyboard.inline_keyboard for b in row}
+
+    async def test_job_queue_expires_search_and_clears_results(self):
+        self.assertEqual(self.conv.conversation_timeout, 600)
+        await self.press(self.first)
+        self.assertIn("srch_results", self.data)
+        job = self.conv.timeout_jobs[self.key]
+        self.assertIn(job, self.app.job_queue.jobs())
+
+        # Execute the scheduled callback without waiting ten minutes.
+        await job.run(self.app)
+        self.errors.assert_not_awaited()
+        self.assertNotIn(self.key, self.conv._conversations)
+        self.assertNotIn(self.key, self.conv.timeout_jobs)
+        self.assertNotIn("srch_results", self.data)
+        self.assertNotIn("srch_movie_view", self.data)
 
     async def test_show_and_back_in_every_ordinary_search_state(self):
         for state in (None, bot.SEARCH_OPTIONS, bot.SEARCH_ADVANCED, bot.SEARCH_RESULTS,
