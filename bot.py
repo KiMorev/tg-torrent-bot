@@ -400,6 +400,9 @@ JACKETT_WARMUP_INTERVAL_SECONDS = settings.jackett_warmup_interval_seconds
 JACKETT_WARMUP_QUERY = settings.jackett_warmup_query
 JACKETT_WARMUP_INDEXERS = settings.jackett_warmup_indexers
 JACKETT_WARMUP_BATCH_SIZE = settings.jackett_warmup_batch_size
+# Allow a browser challenge (Jackett's solver timeout plus HTTP overhead) to
+# complete before background checks mark an otherwise healthy indexer failed.
+JACKETT_BACKGROUND_TIMEOUT_SECONDS = 75
 MOVIE_DISCOVERY_ENABLED = settings.movie_discovery_enabled
 MOVIE_DISCOVERY_INTERVAL_HOURS = settings.movie_discovery_interval_hours
 MOVIE_DISCOVERY_DEBUG_FILE = settings.movie_discovery_debug_file
@@ -1022,12 +1025,14 @@ async def _jackett_movie_discovery_search(
     targets = sorted(active - paused)
     if not targets:
         return []
-    replies = await jackett_client.search_isolated(query, targets)
+    replies = await jackett_client.search_isolated(query, targets, timeout=JACKETT_BACKGROUND_TIMEOUT_SECONDS)
     # Preserve the old category fallback only for a confirmed empty search,
     # not for each empty tracker when the other sources returned movies.
     attempts = replies
     if replies and all(r.status.is_ok and not r.rows for r in replies):
-        replies = await jackett_client.search_isolated(query, targets, categories="")
+        replies = await jackett_client.search_isolated(
+            query, targets, categories="", timeout=JACKETT_BACKGROUND_TIMEOUT_SECONDS,
+        )
         attempts = attempts + replies
     for reply in attempts:
         status = reply.status
@@ -1134,7 +1139,7 @@ async def _run_jackett_warmup_once(
     started = time.monotonic()
     try:
         replies = await jackett_client.search_isolated(
-            JACKETT_WARMUP_QUERY, batch, categories="2000,5000,5070", timeout=10,
+            JACKETT_WARMUP_QUERY, batch, categories="2000,5000,5070", timeout=JACKETT_BACKGROUND_TIMEOUT_SECONDS,
         )
     finally:
         _JACKETT_WARMUP_STATUS.pop("running", None)

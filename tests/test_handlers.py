@@ -729,7 +729,7 @@ class JackettWarmupTests(unittest.IsolatedAsyncioTestCase):
 
             state = bot._load_jackett_guard_state()["indexers"]
         jackett.search_isolated.assert_awaited_once_with(
-            "1080p", ["rutracker", "kinozal"], categories="2000,5000,5070", timeout=10,
+            "1080p", ["rutracker", "kinozal"], categories="2000,5000,5070", timeout=75,
         )
         self.assertEqual(state["rutracker"]["state"], "ok")
         self.assertEqual(state["kinozal"]["state"], "degraded")
@@ -861,9 +861,13 @@ class JackettWarmupTests(unittest.IsolatedAsyncioTestCase):
     async def test_guardian_skips_early_and_stale_retries_then_recovers_slow_source(self):
         jackett = MagicMock()
         jackett.get_indexers_if_idle.return_value = [{"id": "slow"}, {"id": "healthy"}]
-        jackett.search_isolated = AsyncMock(return_value=[
-            IndexerReply(JackettIndexerStatus("slow", "Slow", 2, 0, ""), [], 0.05)
-        ])
+
+        async def search(query, targets, *, categories, timeout):
+            if timeout < 18.5:
+                return [IndexerReply(JackettIndexerStatus("slow", "Slow", 1, 0, "timeout"), [], timeout, "timeout")]
+            return [IndexerReply(JackettIndexerStatus("slow", "Slow", 2, 1, ""), [], 18.5)]
+
+        jackett.search_isolated = AsyncMock(side_effect=search)
         with (
             tempfile.TemporaryDirectory() as tmp,
             patch.object(bot, "state_store", _make_store(tmp)),
@@ -887,6 +891,31 @@ class JackettWarmupTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(jackett.search_isolated.await_count, 1)
             self.assertEqual(jackett.search_isolated.await_args.args[1], ["slow"])
             self.assertEqual(bot._load_jackett_guard_state()["indexers"]["slow"]["state"], "ok")
+            self.assertEqual(bot._load_jackett_guard_state()["indexers"]["slow"]["fail_streak"], 0)
+
+    async def test_movie_discovery_allows_slow_success_and_category_fallback(self):
+        jackett = MagicMock()
+        release = MagicMock()
+
+        async def search(query, targets, *, categories="2000", timeout=15):
+            if timeout < 18.5:
+                return [IndexerReply(JackettIndexerStatus("kinozal", "KZ", 1, 0, "timeout"), [], timeout, "timeout")]
+            rows = [] if categories else [release]
+            return [IndexerReply(JackettIndexerStatus("kinozal", "KZ", 2, len(rows), ""), rows, 18.5)]
+
+        jackett.search_isolated = AsyncMock(side_effect=search)
+        paused = set()
+        counts = {}
+        with patch.object(bot, "jackett_client", jackett):
+            replies = await bot._jackett_movie_discovery_search("2026 1080p", {"kinozal"}, paused, counts)
+
+        self.assertEqual(replies[0].rows, [release])
+        self.assertTrue(replies[0].status.is_ok)
+        self.assertEqual(paused, set())
+        self.assertEqual(counts["kinozal"]["requests"], 2)
+        self.assertEqual(counts["kinozal"]["max_ms"], 18500)
+        self.assertEqual(jackett.search_isolated.await_count, 2)
+        self.assertTrue(all(call.kwargs["timeout"] == 75 for call in jackett.search_isolated.await_args_list))
 
     async def test_warmup_does_not_start_during_manual_download(self):
         jackett = MagicMock()
@@ -3694,7 +3723,7 @@ class MovieDiscoveryCoverageTests(unittest.TestCase):
         scripted = iter(responses)
         last = []
 
-        async def search(query, targets, *, categories="2000"):
+        async def search(query, targets, *, categories="2000", timeout=15):
             if not categories:
                 return list(last)
             response = next(scripted)
@@ -3904,7 +3933,7 @@ class MovieDiscoveryCoverageTests(unittest.TestCase):
         ] + [{"id": "another-tv-only", "movies": False}]
         contacted = []
 
-        async def search(query, targets):
+        async def search(query, targets, *, timeout=15):
             replies = []
             for tracker in targets:
                 contacted.append((query, tracker))
