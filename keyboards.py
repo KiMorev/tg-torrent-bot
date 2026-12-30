@@ -425,6 +425,10 @@ def _admin_diagnostics_keyboard() -> InlineKeyboardMarkup:
 def _admin_diagnostics_detail_keyboard(section: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
+            *([[InlineKeyboardButton(
+                "🔁 Перепроверить проблемные индексеры",
+                callback_data=_admin_callback("guardian_retry"),
+            )]] if section == "jackett" else []),
             [InlineKeyboardButton(
                 "🔄 Проверить снова",
                 callback_data=_admin_callback(f"diag_refresh:{section}"),

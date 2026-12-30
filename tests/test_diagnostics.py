@@ -169,6 +169,23 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn("последний успешный: 28.05 12:00", text)
         self.assertIn("Последняя пачка прогрева: rutracker, kinozal", text)
 
+    def test_guardian_diagnostics_distinguish_api_and_search_without_raw_error(self):
+        report = run_diagnostics(
+            rutracker_client=None, jackett_client=FakeJackett(),
+            ds_client=FakeDownloadStation(), tracker_service=FakeTrackerService(),
+            display_timezone=timezone.utc, jackett_warmup_status={"enabled": True, "guardian_indexers": {
+                "kinozal": {"state": "degraded", "last_error_category": "browser_challenge",
+                            "next_retry_at": "2026-12-30T10:10:00+00:00", "last_error_short": "secret-cookie"},
+                "rutracker": {"state": "ok"},
+            }},
+        )
+        text = format_diagnostics_section(report, "jackett")
+        self.assertIn("API доступен", text)
+        self.assertIn("проверка браузера / Byparr / FlareSolverr", text)
+        self.assertIn("30.12 10:10 UTC", text)
+        self.assertIn("rutracker: работает", text)
+        self.assertNotIn("secret-cookie", text)
+
     def test_run_diagnostics_reports_disabled_optional_services(self) -> None:
         report = run_diagnostics(
             rutracker_client=None,

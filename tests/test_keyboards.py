@@ -303,6 +303,8 @@ class KeyboardTests(unittest.TestCase):
         }
 
         self.assertEqual(buttons["🔄 Проверить снова"], "admin:diag_refresh:jackett")
+        self.assertEqual(buttons["🔁 Перепроверить проблемные индексеры"], "admin:guardian_retry")
+        self.assertNotIn("admin:guardian_retry", [b.callback_data for row in _admin_diagnostics_detail_keyboard("plex").inline_keyboard for b in row])
         self.assertEqual(buttons["⬅️ Назад"], "admin:diagnostics_back")
         self.assertEqual(buttons["✖️ Закрыть"], "admin:close")
 

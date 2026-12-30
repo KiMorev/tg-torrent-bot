@@ -693,6 +693,95 @@ class StartCommandTests(unittest.TestCase):
 
 
 class JackettWarmupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_recovered_indexer_wakes_discovery_and_forces_fresh_collection(self):
+        jackett = MagicMock()
+        jackett.get_indexers_if_idle.return_value = [{"id": "rutracker"}, {"id": "kinozal"}]
+        jackett.search_isolated = AsyncMock(return_value=[
+            IndexerReply(JackettIndexerStatus("rutracker", "RuTracker", 2, 97, ""), [], 16.0),
+            IndexerReply(JackettIndexerStatus("kinozal", "Kinozal", 2, 50, ""), [], 18.0),
+        ])
+        cache = {"last_failed_indexer_ids": ["rutracker", "kinozal"], "cards": [{}]}
+        first = asyncio.Event()
+        refreshed = asyncio.Event()
+
+        async def refresh(*, force_refresh=False):
+            if force_refresh:
+                self.assertEqual(bot._jackett_guard_unready_ids(), set())
+                cache["last_failed_indexer_ids"] = []
+                refreshed.set()
+            else:
+                first.set()
+            return cache
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(bot, "state_store", _make_store(tmp)),
+            patch.object(bot, "jackett_client", jackett),
+            patch.object(bot, "JACKETT_WARMUP_ENABLED", True),
+            patch.object(bot, "JACKETT_WARMUP_INDEXERS", "auto"),
+            patch.object(bot, "JACKETT_INDEXERS", "all"),
+            patch.object(bot, "_JACKETT_WARMUP_STATUS", {}),
+            patch.object(bot, "_movie_discovery_enabled", return_value=True),
+            patch.object(bot, "_load_movie_discovery_cache", return_value=cache),
+            patch.object(bot, "_refresh_movie_discovery_cache", side_effect=refresh) as collect,
+            patch.object(bot, "_run_movie_discovery_notifications", new_callable=AsyncMock) as notify,
+            patch.object(bot, "_notify_admins", new_callable=AsyncMock),
+        ):
+            bot.state_store.save_jackett_guard({"indexers": {
+                tracker: {"state": "manual_required", "fail_streak": 1, "last_error_kind": "status_1",
+                          "last_error_short": "403 cookie", "next_retry_ts": bot.time.time() + 43200}
+                for tracker in ("kinozal", "rutracker")
+            }})
+            task = asyncio.create_task(bot._movie_discovery_loop(MagicMock()))
+            try:
+                await asyncio.wait_for(first.wait(), 2)
+                due = bot._jackett_guard_due_indexers(["rutracker", "kinozal"])
+                self.assertEqual(set(due), {"rutracker", "kinozal"})
+                await bot._run_jackett_warmup_once(due, source="guardian")
+                await asyncio.wait_for(refreshed.wait(), 2)
+                self.assertEqual(collect.await_count, 2)
+                self.assertEqual(collect.await_args.kwargs, {"force_refresh": True})
+                self.assertFalse(notify.await_args.kwargs["skip_push"])
+                self.assertEqual(cache["last_failed_indexer_ids"], [])
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_manual_retry_ignores_backoff_but_respects_busy(self):
+        jackett = MagicMock()
+        jackett.search_isolated = AsyncMock(return_value=[
+            IndexerReply(JackettIndexerStatus("kinozal", "Kinozal", 2, 0, ""), [], 1.0),
+        ])
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(bot, "state_store", _make_store(tmp)),
+            patch.object(bot, "jackett_client", jackett),
+            patch.object(bot, "JACKETT_WARMUP_ENABLED", False),
+            patch.object(bot, "JACKETT_WARMUP_INDEXERS", "kinozal"),
+            patch.object(bot, "_JACKETT_WARMUP_STATUS", {}),
+        ):
+            bot._record_jackett_guard_statuses([JackettIndexerStatus("kinozal", "Kinozal", 1, 0, "Incorrect password")], source="warmup", query="1080p")
+            self.assertEqual(bot._jackett_guard_due_indexers(["kinozal"]), [])
+            jackett.foreground_idle.return_value = False
+            status = await bot._run_jackett_warmup_once(["kinozal"], source="admin", force=True)
+            self.assertEqual(status["last_error"], "busy")
+            jackett.search_isolated.assert_not_awaited()
+            jackett.foreground_idle.return_value = True
+            await bot._run_jackett_warmup_once(["kinozal"], source="admin", force=True)
+            self.assertEqual(bot._jackett_guard_unready_ids(), set())
+
+    async def test_recovery_of_excluded_indexer_does_not_wake_discovery(self):
+        wake = asyncio.Event()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(bot, "state_store", _make_store(tmp)),
+            patch.object(bot, "_movie_discovery_recovery_event", wake),
+            patch.object(bot, "_load_movie_discovery_cache", return_value={"last_failed_indexer_ids": ["kinozal"]}),
+        ):
+            bot._record_jackett_guard_statuses([JackettIndexerStatus("rutracker", "RuTracker", 1, 0, "403 cookie")], source="warmup", query="1080p")
+            bot._record_jackett_guard_statuses([JackettIndexerStatus("rutracker", "RuTracker", 2, 10, "")], source="search", query="1080p")
+            self.assertFalse(wake.is_set())
+
     def test_next_batch_rotates_indexers(self):
         with (
             patch.object(bot, "_jackett_warmup_cursor", 0),
@@ -1430,6 +1519,27 @@ class AdminPanelTests(unittest.TestCase):
         self.assertEqual(update.callback_query.edit_message_text.call_args_list[0].args[0], "🧭 Проверяю раздел…")
         self.assertIn("reply_markup", update.callback_query.edit_message_text.call_args_list[0].kwargs)
         self.assertEqual(update.callback_query.edit_message_text.call_args_list[1].args[0], "jackett detail")
+
+    def test_admin_guardian_retry_checks_without_backoff_and_refreshes_view(self):
+        update = _make_callback_update(chat_id=300, callback_data="admin:guardian_retry")
+        context = _make_context()
+        for status, expected in (
+            ({"last_state": "ok", "failed_indexers": []}, "Проверенные индексеры отвечают"),
+            ({"last_state": "failed", "last_error_kind": "indexer_lookup"}, "Не удалось получить список"),
+            ({"last_state": "skipped", "last_error": "busy"}, "Jackett занят"),
+        ):
+            with (
+                self.subTest(status=status),
+                patch.object(bot, "ADMIN_CHAT_IDS", {300}),
+                patch.object(bot, "_jackett_guard_unready_ids", return_value={"kinozal"}),
+                patch.object(bot, "_run_jackett_warmup_once", AsyncMock(return_value=status)) as retry,
+                patch.object(bot, "_build_diagnostics_section_text", AsyncMock(return_value="jackett detail")) as detail,
+            ):
+                asyncio.run(admin_callback(update, context))
+                retry.assert_awaited_once_with({"kinozal"}, source="admin", force=True)
+                detail.assert_awaited_once_with("jackett", context, refresh=True)
+                self.assertIn(expected, update.callback_query.edit_message_text.call_args.args[0])
+                self.assertIn("reply_markup", update.callback_query.edit_message_text.call_args.kwargs)
 
     def test_admin_diagnostics_back_uses_cached_report_without_refresh(self):
         update = _make_callback_update(chat_id=300, callback_data="admin:diagnostics_back")

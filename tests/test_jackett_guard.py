@@ -8,6 +8,8 @@ from jackett_guard import (
     STATE_OK,
     STATE_QUARANTINED,
     due_indexer_ids,
+    error_category,
+    normalize_payload,
     next_due_delay,
     record_batch_failure,
     record_failure,
@@ -45,7 +47,7 @@ class JackettGuardTests(unittest.TestCase):
             {},
             "noname-club",
             error_kind="status_1",
-            error="Cloudflare protected",
+            error="Incorrect password",
             now=1000,
         )
 
@@ -53,6 +55,32 @@ class JackettGuardTests(unittest.TestCase):
         self.assertEqual(entry["state"], STATE_MANUAL_REQUIRED)
         self.assertEqual(entry["next_retry_ts"], 1000 + 12 * 3600)
         self.assertEqual(due_indexer_ids(state, now=2000), [])
+
+    def test_network_and_browser_errors_never_require_manual_login(self):
+        for error in ("403 cookie", "Cloudflare protected", "FlareSolverr challenge timeout",
+                      "Byparr 502 NS_ERROR_NET_RESET", "login page forbidden", "captcha"):
+            with self.subTest(error=error):
+                state, _ = record_failure({}, "rutracker", error_kind="status_1", error=error, now=1000)
+                entry = state["indexers"]["rutracker"]
+                self.assertEqual(entry["state"], STATE_DEGRADED)
+                self.assertEqual(entry["next_retry_ts"], 1060)
+                self.assertIn(entry["last_error_category"], {"network", "browser_challenge"})
+        self.assertEqual(error_category(error="HTTP 401"), "jackett_api")
+        self.assertEqual(error_category(error="Invalid credentials"), "credentials")
+
+    def test_legacy_false_manual_state_is_immediately_due(self):
+        state = normalize_payload({"indexers": {
+            "kinozal": {"state": "manual_required", "fail_streak": 327,
+                        "last_error_kind": "status_1", "last_error_short": "403 cookie", "next_retry_ts": 50000},
+            "rutracker": {"state": "manual_required", "fail_streak": 1,
+                          "last_error_kind": "status_1", "last_error_short": "Incorrect password", "next_retry_ts": 50000},
+        }})
+        self.assertEqual(due_indexer_ids(state, now=1000), ["kinozal"])
+        self.assertEqual(state["indexers"]["kinozal"]["state"], STATE_QUARANTINED)
+        self.assertEqual(state["indexers"]["rutracker"]["state"], STATE_MANUAL_REQUIRED)
+        state, _ = record_failure(state, "kinozal", error="timeout", now=1000)
+        self.assertEqual(state["indexers"]["kinozal"]["next_retry_ts"], 1900)
+        self.assertEqual(due_indexer_ids(state, now=1001), [])
 
     def test_unready_summary_splits_enabled_and_disabled(self) -> None:
         state, _ = record_batch_failure(

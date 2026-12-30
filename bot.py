@@ -451,6 +451,7 @@ _movie_discovery_refresh_lock: "asyncio.Lock | None" = None
 _movie_discovery_refresh_current_mode: str = ""
 _movie_discovery_refresh_last_mode: str = ""
 _movie_discovery_refresh_last_finished_at: float = 0.0
+_movie_discovery_recovery_event: asyncio.Event | None = None
 
 KP_URL_FILTER = filters.Regex(KP_URL_RE)
 SEARCH_OPTIONS, SEARCH_ADVANCED, SEARCH_RESULTS, SEARCH_SEASON_SELECT, SEARCH_JACKETT_SELECT = range(5)
@@ -937,9 +938,16 @@ def _jackett_warmup_status_snapshot() -> dict:
     status["query"] = JACKETT_WARMUP_QUERY
     status["batch_size"] = JACKETT_WARMUP_BATCH_SIZE
     status["next_check"] = _format_warmup_dt(_next_jackett_warmup_at)
-    entry = _load_jackett_guard_state()["indexers"].get("rutracker", {})
+    indexers = _load_jackett_guard_state()["indexers"]
+    entry = indexers.get("rutracker", {})
     status["rutracker_state"] = entry.get("state")
     status["rutracker_checked_at"] = entry.get("last_checked_at")
+    status["guardian_indexers"] = {
+        tracker: {key: item.get(key) for key in (
+            "state", "fail_streak", "last_error_category", "last_checked_at", "next_retry_at",
+        )}
+        for tracker, item in indexers.items()
+    }
     return status
 
 
@@ -962,6 +970,14 @@ def _record_jackett_guard_statuses(statuses: Iterable, *, source: str, query: st
         query=query,
     )
     _save_jackett_guard_state(state)
+    if source != "movie_discovery" and _movie_discovery_recovery_event is not None:
+        recovered = {e["indexer_id"] for e in events if e.get("kind") == "recovered"}
+        if recovered:
+            cache = _load_movie_discovery_cache()
+            relevant = recovered & set(cache.get("last_failed_indexer_ids") or [])
+            if relevant:
+                logger.info("movie_discovery: guardian recovery wake indexers=%s", ",".join(sorted(relevant)))
+                _movie_discovery_recovery_event.set()
     return events
 
 
@@ -1043,9 +1059,9 @@ async def _jackett_movie_discovery_search(
         if not status.is_ok:
             # A transport timeout can leave Jackett/FlareSolverr working long
             # after we stop waiting. Do not queue more work on that source.
-            manual = _jackett_guard.classify_error(error=status.error) == _jackett_guard.STATE_MANUAL_REQUIRED
-            timed_out = reply.failure == "timeout" or "timeout" in status.error.lower()
-            if reply.failure or manual or timed_out:
+            category = _jackett_guard.error_category(error=status.error)
+            timed_out = reply.failure == "timeout" or "timeout" in status.error.lower() or "timed out" in status.error.lower()
+            if reply.failure or category in {"network", "browser_challenge", "credentials", "jackett_api"} or timed_out:
                 paused.add(tracker)
             if timed_out:
                 row["timeouts"] += 1
@@ -1087,9 +1103,10 @@ async def _run_jackett_warmup_once(
     target_indexers: Iterable[str] | None = None,
     *,
     source: str = "warmup",
+    force: bool = False,
 ) -> dict:
     now_ts = time.time()
-    if not _jackett_warmup_enabled():
+    if jackett_client is None or (not force and not _jackett_warmup_enabled()):
         _JACKETT_WARMUP_STATUS.update({
             "enabled": False,
             "last_state": "disabled",
@@ -1104,6 +1121,8 @@ async def _run_jackett_warmup_once(
             "enabled": True,
             "last_state": state,
             "last_error": pool_error,
+            "last_error_kind": "indexer_lookup",
+            "failed_indexers": [],
             "last_checked": _format_warmup_dt(now_ts),
         })
         if source == "guardian":
@@ -1115,7 +1134,7 @@ async def _run_jackett_warmup_once(
     due = _jackett_guard_due_indexers(pool, limit=JACKETT_WARMUP_BATCH_SIZE)
     if target_indexers is not None:
         targets = {_jackett_guard.normalize_indexer_id(t) for t in target_indexers}
-        batch = [t for t in due if t in targets]
+        batch = [t for t in (pool if force else due) if t in targets]
     else:
         unready = _jackett_guard_unready_ids()
         batch = due or _jackett_warmup_next_batch([t for t in pool if t not in unready])
@@ -1133,7 +1152,7 @@ async def _run_jackett_warmup_once(
     if ((_movie_discovery_refresh_lock and _movie_discovery_refresh_lock.locked())
             or _JACKETT_WARMUP_STATUS.get("running") or not jackett_client.foreground_idle()):
         return {**_JACKETT_WARMUP_STATUS, "last_state": "skipped", "last_error": "busy"}
-    if source == "guardian":
+    if source in {"guardian", "admin"}:
         logger.info("jackett_guard: targeted retry indexers=%s", ",".join(batch))
     _JACKETT_WARMUP_STATUS["running"] = True
     started = time.monotonic()
@@ -5286,16 +5305,19 @@ async def _movie_discovery_loop(app: "Application") -> None:
         logger.info("Movie discovery disabled")
         return
 
+    global _movie_discovery_recovery_event
+    recovery_event = asyncio.Event()
+    _movie_discovery_recovery_event = recovery_event
     interval = MOVIE_DISCOVERY_INTERVAL_HOURS * 3600
 
     first_refresh_done = False
 
-    async def _refresh_and_notify() -> None:
+    async def _refresh_and_notify(*, recovered: bool = False) -> None:
         nonlocal first_refresh_done
         is_first = not first_refresh_done
         if is_first:
             logger.info("movie_discovery: first refresh after startup BEGIN")
-        cache = await _refresh_movie_discovery_cache()
+        cache = await _refresh_movie_discovery_cache(force_refresh=True) if recovered else await _refresh_movie_discovery_cache()
         # After startup, only a previous saved top ten can confirm incoming cards.
         await _run_movie_discovery_notifications(cache, app, skip_push=is_first)
         if is_first:
@@ -5396,8 +5418,14 @@ async def _movie_discovery_loop(app: "Application") -> None:
             startup_ready_notified = True
 
         while True:
-            await asyncio.sleep(current_interval)
-            await _run_background_step("movie discovery refresh", _refresh_and_notify)
+            recovered = False
+            try:
+                await asyncio.wait_for(recovery_event.wait(), timeout=current_interval)
+                recovery_event.clear()
+                recovered = True
+            except asyncio.TimeoutError:
+                pass
+            await _run_background_step("movie discovery refresh", lambda: _refresh_and_notify(recovered=recovered))
             failed_specs, failed_enabled, failed_disabled = _read_degradation_signal()
             card_count = _read_card_count()
             if failed_specs or failed_enabled:
@@ -5441,6 +5469,9 @@ async def _movie_discovery_loop(app: "Application") -> None:
     except asyncio.CancelledError:
         logger.info("Movie discovery loop stopped")
         raise
+    finally:
+        if _movie_discovery_recovery_event is recovery_event:
+            _movie_discovery_recovery_event = None
 
 
 def _find_task(tasks: list[dict], task_id: str) -> dict | None:
@@ -14239,6 +14270,17 @@ async def _run_search(send_fn, context: ContextTypes.DEFAULT_TYPE, search_query:
                         if isinstance(response, tuple) and len(response) == 2:
                             j_results_raw = list(response[0] or [])
                             j_statuses_raw = list(response[1] or [])
+                            # Only the statuses from this exact request may prove recovery.
+                            # Never use the legacy shared last-statuses side channel here.
+                            try:
+                                unready = _jackett_guard_unready_ids()
+                                recovered = [st for st in j_statuses_raw
+                                             if getattr(st, "is_ok", False)
+                                             and getattr(st, "indexer_id", "") in unready]
+                                if recovered:
+                                    _record_jackett_guard_statuses(recovered, source="search", query=base_query)
+                            except Exception:
+                                logger.warning("jackett_guard: could not record foreground recovery", exc_info=True)
                         else:
                             logger.debug("Jackett search_with_statuses returned unexpected shape in _run_search; falling back to search()")
                             j_results_raw = await asyncio.wait_for(
@@ -26581,6 +26623,34 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             parse_mode="HTML",
             reply_markup=_admin_diagnostics_keyboard(),
         )
+        return
+
+    if action == "guardian_retry":
+        keyboard = _admin_diagnostics_detail_keyboard("jackett")
+        await _safe_edit_callback(query, "Проверяю проблемные индексеры Jackett…", reply_markup=keyboard)
+        try:
+            status = await _run_jackett_warmup_once(
+                _jackett_guard_unready_ids(), source="admin", force=True,
+            )
+            if status.get("last_state") == "disabled":
+                result = "Jackett не настроен."
+            elif status.get("last_state") == "skipped":
+                result = ("Jackett занят, повторите позже." if status.get("last_error") == "busy"
+                          else "Нет проблемных индексеров в настроенной группе.")
+            elif status.get("last_error_kind") == "indexer_lookup":
+                result = "Не удалось получить список индексеров Jackett. Попробуйте снова."
+            else:
+                failed = status.get("failed_indexers") or []
+                result = ("Не восстановились: " + ", ".join(map(str, failed)) if failed
+                          else "Проверенные индексеры отвечают.")
+        except Exception:
+            logger.exception("jackett_guard: manual retry failed")
+            result = "Не удалось завершить проверку. Попробуйте снова."
+        try:
+            detail = await _build_diagnostics_section_text("jackett", context, refresh=True)
+        except Exception:
+            detail = "Диагностика временно недоступна."
+        await _safe_edit_callback(query, f"{html_module.escape(result)}\n\n{detail}", parse_mode="HTML", reply_markup=keyboard)
         return
 
     if action.startswith("diag_refresh:"):
