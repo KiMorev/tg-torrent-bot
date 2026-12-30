@@ -19,26 +19,20 @@ STATE_MANUAL_REQUIRED = "manual_required"
 
 UNREADY_STATES = {STATE_WARMING, STATE_DEGRADED, STATE_QUARANTINED, STATE_MANUAL_REQUIRED}
 
-_TRANSIENT_BACKOFF_SECONDS = (60, 180, 600, 1800, 3600)
+_TRANSIENT_BACKOFF_SECONDS = (60, 180, 600, 900)
 _MANUAL_RECHECK_SECONDS = 12 * 3600
 _QUARANTINE_AFTER_FAILURES = 3
 _RECENT_RECOVERIES_LIMIT = 20
 
-_MANUAL_MARKERS = (
-    "cloudflare",
-    "ddos-guard",
-    "flaresolverr",
-    "cookie",
-    "captcha",
-    "login",
-    "signin",
-    "auth",
-    "unauthorized",
-    "forbidden",
-    "invalid api",
-    "api key",
-    "api-key",
-)
+# A challenge or rejected cookie is not proof of invalid credentials.
+_NETWORK_MARKERS = ("timeout", "timed out", "net_reset", "connection reset", "connection refused",
+                    "network", "dns", "tls", "ssl", "502", "503", "504", "429", "bad gateway")
+_CHALLENGE_MARKERS = ("cloudflare", "ddos-guard", "flaresolverr", "byparr", "challenge",
+                      "cookie", "captcha", "turnstile", "403", "forbidden")
+_MANUAL_MARKERS = ("invalid credentials", "incorrect credentials", "invalid password", "incorrect password",
+                   "wrong password", "invalid username", "incorrect username", "invalid api key",
+                   "invalid apikey", "api key is invalid", "account suspended", "account disabled",
+                   "two-factor authentication required", "неверный пароль", "неверный логин")
 
 
 def now_ts() -> float:
@@ -73,6 +67,15 @@ def normalize_payload(payload: dict | None) -> dict:
         entry["fail_streak"] = max(0, _to_int(entry.get("fail_streak")))
         entry["zero_streak"] = max(0, _to_int(entry.get("zero_streak")))
         entry["next_retry_ts"] = max(0.0, _to_float(entry.get("next_retry_ts")))
+        if entry["state"] in UNREADY_STATES and not entry.get("last_error_category"):
+            category = error_category(entry.get("last_error_kind"), entry.get("last_error_short"))
+            entry["last_error_category"] = category
+            # Older releases classified even HTTP 403/cookies as manual.
+            # Make these entries due immediately, without waiting 12 hours.
+            if entry["state"] == STATE_MANUAL_REQUIRED and category != "credentials":
+                entry["state"] = STATE_QUARANTINED if entry["fail_streak"] >= _QUARANTINE_AFTER_FAILURES else STATE_DEGRADED
+                entry["next_retry_ts"] = 0.0
+                entry["next_retry_at"] = ""
         clean_indexers[indexer_id] = entry
     recent = payload.get("recent_recoveries")
     if not isinstance(recent, list):
@@ -85,14 +88,24 @@ def normalize_payload(payload: dict | None) -> dict:
     }
 
 
-def classify_error(error_kind: object = "", error: object = "") -> str:
+def error_category(error_kind: object = "", error: object = "") -> str:
     kind = str(error_kind or "").strip().lower()
     text = str(error or "").strip().lower()
+    if any(marker in text for marker in _NETWORK_MARKERS) or kind in {"network", "timeout"}:
+        return "network"
+    if any(marker in text for marker in _CHALLENGE_MARKERS):
+        return "browser_challenge"
     if kind in {"auth", "manual_required"}:
-        return STATE_MANUAL_REQUIRED
+        return "credentials"
     if any(marker in text for marker in _MANUAL_MARKERS):
-        return STATE_MANUAL_REQUIRED
-    return STATE_DEGRADED
+        return "credentials"
+    if text in {"http 401", "http 404", "missing_report", "invalid_response"}:
+        return "jackett_api"
+    return "indexer"
+
+
+def classify_error(error_kind: object = "", error: object = "") -> str:
+    return STATE_MANUAL_REQUIRED if error_category(error_kind, error) == "credentials" else STATE_DEGRADED
 
 
 def record_success(
@@ -129,6 +142,7 @@ def record_success(
         "zero_streak": 0,
         "last_error_kind": "",
         "last_error_short": "",
+        "last_error_category": "",
         "next_retry_ts": 0.0,
         "next_retry_at": "",
     }
@@ -165,7 +179,8 @@ def record_failure(
     indexers = state["indexers"]
     previous = indexers.get(indexer_id, {})
     fail_streak = max(0, _to_int(previous.get("fail_streak"))) + 1
-    classified = classify_error(error_kind, error)
+    category = error_category(error_kind, error)
+    classified = STATE_MANUAL_REQUIRED if category == "credentials" else STATE_DEGRADED
     if classified == STATE_MANUAL_REQUIRED:
         new_state = STATE_MANUAL_REQUIRED
         retry_after = _MANUAL_RECHECK_SECONDS
@@ -190,6 +205,7 @@ def record_failure(
         "last_checked_at": ts_text(ts),
         "last_error_at": ts_text(ts),
         "last_error_kind": str(error_kind or ""),
+        "last_error_category": category,
         "last_error_short": _short_error(error),
         "fail_streak": fail_streak,
         "next_retry_ts": next_retry_ts,

@@ -264,6 +264,35 @@ def _jackett_rutracker_detail(warmup_status: dict | None) -> str:
     return f"   RuTracker через Jackett (последняя проверка): {label}{suffix}"
 
 
+def _jackett_guardian_details(warmup_status: dict | None) -> list[str]:
+    entries = (warmup_status or {}).get("guardian_indexers") or {}
+    if not entries:
+        return []
+    states = {"ok": "работает", "warming": "прогрев", "degraded": "повтор",
+              "quarantined": "на паузе", "manual_required": "нужна проверка настроек"}
+    categories = {"network": "сеть / тайм-аут", "browser_challenge": "проверка браузера / Byparr / FlareSolverr",
+                  "credentials": "явная ошибка учётных данных", "jackett_api": "ответ API Jackett",
+                  "indexer": "ошибка индексера (причина не определена)"}
+    details = ["   Guardian: последние результаты поиска (причина по ответу Jackett)"]
+    ordered = sorted(entries.items(), key=lambda item: (item[1].get("state") == "ok", item[0]))
+    for tracker, entry in ordered[:20]:
+        state = states.get(entry.get("state"), "нет данных")
+        line = f"   • {html.escape(tracker)}: {state}"
+        category = categories.get(entry.get("last_error_category"))
+        if category and entry.get("state") != "ok":
+            line += f" · {category}"
+        checked = _short_datetime(entry.get("last_checked_at"))
+        if checked:
+            line += f" · проверено {checked} UTC"
+        next_retry = _short_datetime(entry.get("next_retry_at"))
+        if next_retry:
+            line += f" · повтор {next_retry} UTC"
+        details.append(line)
+    if len(ordered) > 20:
+        details.append(f"   Ещё индексеров: {len(ordered) - 20}")
+    return details
+
+
 def _jackett_diagnostic(jackett_client, warmup_status: dict | None = None) -> ServiceDiagnostic:
     if jackett_client is None:
         return ServiceDiagnostic("Jackett", "disabled", _summary("disabled", "🌐", "Jackett", "не настроен"))
@@ -271,23 +300,31 @@ def _jackett_diagnostic(jackett_client, warmup_status: dict | None = None) -> Se
     try:
         diag = jackett_client.test_connection()
     except Exception as exc:
-        return _jackett_error(str(exc))
+        error = _jackett_error(str(exc))
+        return ServiceDiagnostic(error.name, error.status, error.summary,
+                                 [*error.details, *_jackett_guardian_details(warmup_status)])
 
     if not diag.get("api_ok"):
-        error = diag.get("error", "Неизвестная ошибка")
-        return _jackett_error(str(error))
+        error = _jackett_error(str(diag.get("error", "Неизвестная ошибка")))
+        return ServiceDiagnostic(error.name, error.status, error.summary,
+                                 [*error.details, *_jackett_guardian_details(warmup_status)])
 
     indexer_names = [i["name"] if isinstance(i, dict) else i for i in diag.get("indexers", [])]
     indexer_list = ", ".join(indexer_names[:10]) or "нет"
     if len(indexer_names) > 10:
         indexer_list += f" (+{len(indexer_names) - 10})"
 
+    entries = (warmup_status or {}).get("guardian_indexers") or {}
+    degraded = sum(entry.get("state") in {"warming", "degraded", "quarantined", "manual_required"}
+                   for entry in entries.values())
+    status = "warn" if degraded else "ok"
+    summary = f"API доступен · {degraded} индексер(ов) с ошибками поиска" if degraded else f"подключен · {len(indexer_names)} {_plural_ru(len(indexer_names), 'индексер', 'индексера', 'индексеров')}"
     return ServiceDiagnostic(
         "Jackett",
-        "ok",
-        _summary("ok", "🌐", "Jackett", f"подключен · {len(indexer_names)} {_plural_ru(len(indexer_names), 'индексер', 'индексера', 'индексеров')}"),
+        status,
+        _summary(status, "🌐", "Jackett", summary),
         [f"   Индексеры: {html.escape(indexer_list)}", _jackett_rutracker_detail(warmup_status),
-         *_jackett_warmup_details(warmup_status)],
+         *_jackett_warmup_details(warmup_status), *_jackett_guardian_details(warmup_status)],
     )
 
 
